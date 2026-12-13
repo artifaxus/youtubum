@@ -34,6 +34,15 @@ class Settings(BaseSettings):
     # Длина одного запроса к TTS в символах (у модели лимит ~10 минут аудио на запрос)
     tts_chunk_chars: int = Field(default=2500, alias="YOUTUBUM_TTS_CHUNK_CHARS")
 
+    # media-picker: длина сцены (сек чтения на один кадр), ширина кадра, источники
+    media_scene_seconds: float = Field(default=8.0, alias="YOUTUBUM_MEDIA_SCENE_SECONDS")
+    media_max_width: int = Field(default=1920, alias="YOUTUBUM_MEDIA_MAX_WIDTH")
+    media_sources: str = Field(default="pexels,pixabay,wikimedia", alias="YOUTUBUM_MEDIA_SOURCES")
+    # Глубина размышлений Claude при раскадровке
+    media_effort: str = Field(default="medium", alias="YOUTUBUM_MEDIA_EFFORT")
+    # User-Agent для запросов к стокам (Wikimedia просит указывать контакт)
+    http_user_agent: str | None = Field(default=None, alias="YOUTUBUM_HTTP_USER_AGENT")
+
     anthropic_api_key: SecretStr | None = Field(default=None, alias="ANTHROPIC_API_KEY")
     gemini_api_key: SecretStr | None = Field(default=None, alias="GEMINI_API_KEY")
     pexels_api_key: SecretStr | None = Field(default=None, alias="PEXELS_API_KEY")
