@@ -20,6 +20,7 @@ from youtubum.core.prompts import (
     PromptError,
     PromptRegistry,
 )
+from youtubum.media_picker.cli import app as media_app
 from youtubum.script_generator.cli import app as script_app
 from youtubum.voiceover.cli import app as voice_app
 
@@ -30,6 +31,7 @@ app.add_typer(project_app, name="project")
 app.add_typer(prompts_app, name="prompts")
 app.add_typer(script_app, name="script")
 app.add_typer(voice_app, name="voice")
+app.add_typer(media_app, name="media")
 
 
 def _registry() -> PromptRegistry:

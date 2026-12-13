@@ -63,14 +63,28 @@ ChapterWeight = Literal["core", "important", "service"]
 
 
 class MediaItem(BaseModel):
+    """Один кадр главы: футаж или картинка на отрезок закадрового текста.
+
+    start/end — доли главы от 0 до 1 (по словам текста), а не секунды: монтаж
+    умножает их на длительность озвучки главы. Кадры идут по порядку сцен и
+    покрывают главу без промежутков; сцена без найденного кадра в список не
+    попадает, и монтаж растягивает соседний кадр.
+    """
+
     file: str  # путь относительно папки видео, например media/ch01_003.mp4
     kind: Literal["video", "image"]
     source: Literal["pexels", "pixabay", "wikimedia", "local"]
-    source_url: str | None = None
+    source_url: str | None = None  # страница файла на стоке
+    source_id: str | None = None  # id на стоке: чтобы не брать один кадр дважды
     author: str | None = None
     license: str | None = None
     duration: float | None = None  # секунды, для видео
+    width: int | None = None
+    height: int | None = None
     query: str | None = None  # по какому запросу найдено
+    scene: int | None = None  # номер сцены в media/scenes.json
+    start: float | None = None  # доля главы, 0..1
+    end: float | None = None
 
 
 class Chapter(BaseModel):
