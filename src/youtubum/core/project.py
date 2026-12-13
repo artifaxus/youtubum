@@ -6,7 +6,7 @@
         project.json   — манифест (схема ниже), его пишет только этот модуль
         script/        — план и тексты глав (script-generator)
         media/         — футажи и картинки (media-picker)
-        audio/         — озвучка и музыка (script-generator / auto-montage)
+        audio/         — озвучка (voiceover) и музыка (auto-montage)
         render/        — готовое видео (auto-montage)
 
 Модули никогда не вызывают друг друга напрямую: каждый читает project.json,
@@ -44,7 +44,7 @@ class Stage(StrEnum):
     NICHE = "niche"  # niche-analyzer: выбор темы
     PLAN = "plan"  # script-generator: план по промпту плана
     SCRIPT = "script"  # script-generator: тексты глав
-    VOICE = "voice"  # озвучка глав (Gemini TTS)
+    VOICE = "voice"  # voiceover: озвучка глав (Gemini TTS) или готовый аудиофайл
     MEDIA = "media"  # media-picker: футажи под главы
     MONTAGE = "montage"  # auto-montage: сборка ролика
 
@@ -83,6 +83,7 @@ class Chapter(BaseModel):
     script_file: str | None = None  # script/ch01.md
     audio_file: str | None = None  # audio/ch01.wav
     audio_duration: float | None = None  # секунды
+    audio_source: Literal["tts", "imported"] | None = None  # сгенерирована или загружена
     media: list[MediaItem] = Field(default_factory=list)
 
 
@@ -114,6 +115,10 @@ class ProjectManifest(BaseModel):
         default_factory=lambda: {s: StageState() for s in Stage}
     )
     plan_file: str | None = None  # script/plan.md
+    # Готовая озвучка всего ролика одним файлом (загружена пользователем);
+    # если задана, монтаж берёт её вместо озвучки по главам.
+    voiceover_file: str | None = None  # audio/voiceover.mp3
+    voiceover_duration: float | None = None  # секунды
     chapters: list[Chapter] = Field(default_factory=list)
     music: list[MusicTrack] = Field(default_factory=list)
     render_file: str | None = None  # render/final.mp4
@@ -178,6 +183,14 @@ class VideoProject:
                 f"{path}: версия схемы {version}, а этот YouTubum понимает {SCHEMA_VERSION}"
             )
         return cls(root, ProjectManifest.model_validate(data))
+
+    @classmethod
+    def open(cls, ref: str | Path, projects_dir: Path) -> VideoProject:
+        """Открыть по пути к папке видео или по её имени в projects_dir."""
+        path = Path(ref).expanduser()
+        if not (path / MANIFEST_NAME).is_file():
+            path = projects_dir / str(ref)
+        return cls.load(path)
 
     @staticmethod
     def list(projects_dir: Path) -> list[Path]:

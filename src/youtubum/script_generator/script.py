@@ -214,7 +214,8 @@ def write_chapters(
         raise
     all_done = all(c.script_file and project.path(c.script_file).is_file() for c in m.chapters)
     project.set_stage(Stage.SCRIPT, "done" if all_done else "pending")
-    if written:
+    if written and not project.manifest.voiceover_file:
+        # Тексты изменились — озвучку по главам нужно доделать (этап voiceover).
         project.manifest.stages[Stage.VOICE].status = "pending"
         project.save()
     return written
