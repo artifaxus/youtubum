@@ -1,0 +1,175 @@
+"""Общий CLI: `youtubum project ...` и `youtubum prompts ...`.
+
+Модули по мере появления добавляют сюда свои группы команд
+(`youtubum script ...`, `youtubum media ...` и т. д.).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from youtubum.core.config import get_settings
+from youtubum.core.importers import read_prompt_file
+from youtubum.core.project import ProjectError, VideoProject
+from youtubum.core.prompts import (
+    MAX_CHAPTER_PROMPTS,
+    MAX_PLAN_PROMPTS,
+    PromptError,
+    PromptRegistry,
+)
+
+app = typer.Typer(help="YouTubum — производство YouTube-видео.", no_args_is_help=True)
+project_app = typer.Typer(help="Папки видео (project.json).", no_args_is_help=True)
+prompts_app = typer.Typer(help="Реестр промптов плана и главы.", no_args_is_help=True)
+app.add_typer(project_app, name="project")
+app.add_typer(prompts_app, name="prompts")
+
+
+def _registry() -> PromptRegistry:
+    return PromptRegistry(get_settings().prompts_dir)
+
+
+def _fail(exc: Exception) -> None:
+    typer.secho(f"Ошибка: {exc}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(1)
+
+
+# --- project ---------------------------------------------------------------
+
+
+@project_app.command("new")
+def project_new(
+    title: Annotated[str, typer.Argument(help="Название ролика")],
+    plan_prompt: Annotated[
+        str | None, typer.Option("--plan", help="id промпта плана (см. `prompts list`)")
+    ] = None,
+    topic: Annotated[str | None, typer.Option(help="Тема, если отличается от названия")] = None,
+) -> None:
+    """Создать папку видео."""
+    settings = get_settings()
+    fields: dict[str, object] = {
+        "llm_model": settings.llm_model,
+        "tts_model": settings.tts_model,
+        "tts_voice": settings.tts_voice,
+    }
+    try:
+        if plan_prompt:
+            reg = _registry()
+            plan = reg.get_plan(plan_prompt)
+            fields.update(
+                plan_prompt_id=plan.id,
+                chapter_prompt_id=plan.chapter_prompt,
+                target_minutes=plan.target_minutes,
+            )
+        project = VideoProject.create(settings.projects_dir, title, topic, **fields)
+    except (PromptError, ProjectError) as exc:
+        _fail(exc)
+    typer.echo(project.root)
+
+
+@project_app.command("list")
+def project_list() -> None:
+    """Показать все папки видео."""
+    for root in VideoProject.list(get_settings().projects_dir):
+        m = VideoProject.load(root).manifest
+        done = [s.value for s, st in m.stages.items() if st.status == "done"]
+        typer.echo(f"{root.name}\t{m.title}\tготово: {', '.join(done) or '—'}")
+
+
+@project_app.command("show")
+def project_show(path: Annotated[Path, typer.Argument(help="Папка видео")]) -> None:
+    """Вывести project.json."""
+    try:
+        typer.echo(VideoProject.load(path).manifest.model_dump_json(indent=2))
+    except ProjectError as exc:
+        _fail(exc)
+
+
+# --- prompts ---------------------------------------------------------------
+
+
+@prompts_app.command("list")
+def prompts_list() -> None:
+    """Показать промпты и их связи."""
+    reg = _registry()
+    typer.echo(f"Промпты главы ({len(reg.chapters)}/{MAX_CHAPTER_PROMPTS}):")
+    for c in reg.chapters:
+        typer.echo(f"  {c.id}\t{c.title}")
+    typer.echo(f"Промпты плана ({len(reg.plans)}/{MAX_PLAN_PROMPTS}):")
+    for p in reg.plans:
+        minutes = f"{p.target_minutes} мин" if p.target_minutes else "—"
+        typer.echo(f"  {p.id}\t{p.title}\t{minutes}\t→ глава: {p.chapter_prompt}")
+
+
+@prompts_app.command("add-chapter")
+def prompts_add_chapter(
+    prompt_id: Annotated[str, typer.Argument(help="id, например chapter-main")],
+    file: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help=".docx/.md/.txt")],
+    title: Annotated[str | None, typer.Option(help="Человекочитаемое название")] = None,
+    replace: Annotated[bool, typer.Option("--replace", help="Заменить существующий")] = False,
+) -> None:
+    """Добавить промпт написания одной главы."""
+    try:
+        _registry().add_chapter(prompt_id, title or file.stem, read_prompt_file(file), replace)
+    except (PromptError, ValueError) as exc:
+        _fail(exc)
+    typer.echo(f"Добавлен промпт главы {prompt_id}")
+
+
+@prompts_app.command("add-plan")
+def prompts_add_plan(
+    prompt_id: Annotated[str, typer.Argument(help="id, например plan-20")],
+    file: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help=".docx/.md/.txt")],
+    chapter: Annotated[str, typer.Option("--chapter", help="id связанного промпта главы")],
+    minutes: Annotated[int | None, typer.Option(help="Длительность ролика, мин")] = None,
+    title: Annotated[str | None, typer.Option(help="Человекочитаемое название")] = None,
+    replace: Annotated[bool, typer.Option("--replace", help="Заменить существующий")] = False,
+) -> None:
+    """Добавить промпт генерации плана и связать его с промптом главы."""
+    try:
+        _registry().add_plan(
+            prompt_id, title or file.stem, read_prompt_file(file), chapter, minutes, replace
+        )
+    except (PromptError, ValueError) as exc:
+        _fail(exc)
+    typer.echo(f"Добавлен промпт плана {prompt_id} → {chapter}")
+
+
+@prompts_app.command("link")
+def prompts_link(plan_id: str, chapter_id: str) -> None:
+    """Связать промпт плана с другим промптом главы."""
+    try:
+        _registry().link(plan_id, chapter_id)
+    except PromptError as exc:
+        _fail(exc)
+    typer.echo(f"{plan_id} → {chapter_id}")
+
+
+@prompts_app.command("remove")
+def prompts_remove(
+    kind: Annotated[str, typer.Argument(help="plan или chapter")], prompt_id: str
+) -> None:
+    """Удалить промпт."""
+    if kind not in ("plan", "chapter"):
+        _fail(ValueError("kind должен быть plan или chapter"))
+    try:
+        _registry().remove(kind, prompt_id)  # type: ignore[arg-type]
+    except PromptError as exc:
+        _fail(exc)
+    typer.echo(f"Удалён {kind} {prompt_id}")
+
+
+@prompts_app.command("render-plan")
+def prompts_render_plan(plan_id: str, topic: str) -> None:
+    """Показать промпт плана с подставленной темой (для проверки)."""
+    try:
+        typer.echo(_registry().render_plan(plan_id, topic))
+    except PromptError as exc:
+        _fail(exc)
+
+
+if __name__ == "__main__":
+    app()
