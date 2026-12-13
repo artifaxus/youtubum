@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 DEFAULT_LLM_MODEL = "claude-sonnet-5-5"
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_TTS_VOICE = "Iapetus"
+DEFAULT_WORDS_PER_MINUTE = 130  # темп спокойного русского дикторского чтения
 
 
 class Settings(BaseSettings):
@@ -21,6 +22,17 @@ class Settings(BaseSettings):
     llm_model: str = Field(default=DEFAULT_LLM_MODEL, alias="YOUTUBUM_LLM_MODEL")
     tts_model: str = Field(default=DEFAULT_TTS_MODEL, alias="YOUTUBUM_TTS_MODEL")
     tts_voice: str = Field(default=DEFAULT_TTS_VOICE, alias="YOUTUBUM_TTS_VOICE")
+
+    # Глубина размышлений Claude при написании: low / medium / high / xhigh / max
+    llm_effort: str = Field(default="high", alias="YOUTUBUM_LLM_EFFORT")
+    # Сколько слов диктор произносит за минуту: минуты из плана → объём главы в словах
+    words_per_minute: int = Field(
+        default=DEFAULT_WORDS_PER_MINUTE, alias="YOUTUBUM_WORDS_PER_MINUTE"
+    )
+    # Необязательная манера чтения для TTS, например «спокойно, уверенно, с лёгкой иронией»
+    tts_style: str = Field(default="", alias="YOUTUBUM_TTS_STYLE")
+    # Длина одного запроса к TTS в символах (у модели лимит ~10 минут аудио на запрос)
+    tts_chunk_chars: int = Field(default=2500, alias="YOUTUBUM_TTS_CHUNK_CHARS")
 
     anthropic_api_key: SecretStr | None = Field(default=None, alias="ANTHROPIC_API_KEY")
     gemini_api_key: SecretStr | None = Field(default=None, alias="GEMINI_API_KEY")
