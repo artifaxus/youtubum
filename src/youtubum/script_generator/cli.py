@@ -1,8 +1,7 @@
-"""`youtubum script ...`: план, главы, озвучка."""
+"""`youtubum script ...`: план и главы сценария. Озвучка — отдельный модуль voiceover."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -13,13 +12,10 @@ from youtubum.core.prompts import PromptError, PromptRegistry
 
 from .llm import ClaudeWriter, LLMError, Usage
 from .script import ScriptError, generate_plan, write_chapters
-from .tts import GeminiSpeaker, TTSError, voice_chapters
 
-app = typer.Typer(
-    help="Сценарий: план → главы (Claude) → озвучка (Gemini TTS).", no_args_is_help=True
-)
+app = typer.Typer(help="Сценарий: план → главы (Claude).", no_args_is_help=True)
 
-ERRORS = (ProjectError, PromptError, ScriptError, LLMError, TTSError)
+ERRORS = (ProjectError, PromptError, ScriptError, LLMError)
 
 ProjectArg = Annotated[str, typer.Argument(help="Папка видео или её имя в ~/.youtubum/projects")]
 OnlyOpt = Annotated[
@@ -39,26 +35,12 @@ def _fail(exc: Exception) -> None:
 
 
 def open_project(ref: str, settings: Settings) -> VideoProject:
-    path = Path(ref).expanduser()
-    if not (path / "project.json").is_file():
-        path = settings.projects_dir / ref
-    return VideoProject.load(path)
+    return VideoProject.open(ref, settings.projects_dir)
 
 
 def make_writer(settings: Settings, model: str | None = None) -> ClaudeWriter:
     key = settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else None
     return ClaudeWriter(model=model or settings.llm_model, api_key=key, effort=settings.llm_effort)
-
-
-def make_speaker(settings: Settings, voice: str | None = None) -> GeminiSpeaker:
-    if not settings.gemini_api_key:
-        raise TTSError("Не задан GEMINI_API_KEY в .env")
-    return GeminiSpeaker(
-        model=settings.tts_model,
-        voice=voice or settings.tts_voice,
-        api_key=settings.gemini_api_key.get_secret_value(),
-        style=settings.tts_style,
-    )
 
 
 def _usage(usage: Usage) -> None:
@@ -120,41 +102,12 @@ def cmd_chapters(project: ProjectArg, only: OnlyOpt = None, force: ForceOpt = Fa
     _usage(writer.usage)
 
 
-@app.command("voice")
-def cmd_voice(
-    project: ProjectArg,
-    only: OnlyOpt = None,
-    force: ForceOpt = False,
-    voice: Annotated[str | None, typer.Option(help="Голос вместо заданного в настройках")] = None,
-) -> None:
-    """Озвучить главы через Gemini TTS."""
-    settings = get_settings()
-    try:
-        p = open_project(project, settings)
-        speaker = make_speaker(settings, voice or p.manifest.tts_voice)
-        p.manifest.tts_model = speaker.model
-        voice_chapters(
-            p,
-            speaker,
-            chunk_chars=settings.tts_chunk_chars,
-            style=settings.tts_style,
-            only=only,
-            force=force,
-            on_progress=_echo,
-        )
-    except ERRORS as exc:
-        _fail(exc)
-    total = sum(c.audio_duration or 0 for c in p.manifest.chapters)
-    typer.echo(f"Озвучка: {total / 60:.1f} мин всего")
-
-
 @app.command("all")
 def cmd_all(
     project: ProjectArg,
     plan_prompt: Annotated[str | None, typer.Option("--plan", help="id промпта плана")] = None,
-    no_voice: Annotated[bool, typer.Option("--no-voice", help="Без озвучки")] = False,
 ) -> None:
-    """План → главы → озвучка одной командой (готовые этапы пропускаются)."""
+    """План → главы одной командой (готовый план и главы пропускаются)."""
     settings = get_settings()
     try:
         p = open_project(project, settings)
@@ -172,17 +125,7 @@ def cmd_all(
                 on_progress=_echo,
             )
         write_chapters(p, registry, writer, on_progress=_echo)
-        _usage(writer.usage)
-        if not no_voice:
-            speaker = make_speaker(settings, p.manifest.tts_voice)
-            p.manifest.tts_model = speaker.model
-            voice_chapters(
-                p,
-                speaker,
-                chunk_chars=settings.tts_chunk_chars,
-                style=settings.tts_style,
-                on_progress=_echo,
-            )
     except ERRORS as exc:
         _fail(exc)
-    typer.echo(f"Готово: {p.root}")
+    _usage(writer.usage)
+    typer.echo(f"Сценарий готов: {p.root / 'script'}")

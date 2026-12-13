@@ -30,7 +30,7 @@ PARTS_DIR = "audio/.parts"
 Progress = Callable[[str], None]
 
 
-class TTSError(Exception):
+class VoiceError(Exception):
     pass
 
 
@@ -98,7 +98,7 @@ def to_pcm(data: bytes, mime_type: str | None = None) -> bytes:
                 SAMPLE_WIDTH,
                 CHANNELS,
             ):
-                raise TTSError(
+                raise VoiceError(
                     f"Неожиданный формат аудио: {w.getframerate()} Гц, "
                     f"{w.getsampwidth() * 8} бит, {w.getnchannels()} кан."
                 )
@@ -106,7 +106,7 @@ def to_pcm(data: bytes, mime_type: str | None = None) -> bytes:
     if mime_type and "rate=" in mime_type:
         rate = int(re.search(r"rate=(\d+)", mime_type).group(1))  # type: ignore[union-attr]
         if rate != SAMPLE_RATE:
-            raise TTSError(f"Неожиданная частота {rate} Гц в {mime_type}")
+            raise VoiceError(f"Неожиданная частота {rate} Гц в {mime_type}")
     return data
 
 
@@ -182,9 +182,9 @@ class GeminiSpeaker:
                     if p.inline_data and p.inline_data.data:
                         return to_pcm(p.inline_data.data, p.inline_data.mime_type)
             reason = response.candidates[0].finish_reason if response.candidates else None
-            last_error = TTSError(f"TTS вернул ответ без аудио (finish_reason={reason})")
+            last_error = VoiceError(f"TTS вернул ответ без аудио (finish_reason={reason})")
             time.sleep(2**attempt)
-        raise last_error or TTSError("TTS не вернул аудио")
+        raise last_error or VoiceError("TTS не вернул аудио")
 
 
 # --- озвучка проекта ---------------------------------------------------------
@@ -192,6 +192,16 @@ class GeminiSpeaker:
 
 def _noop(_: str) -> None:
     pass
+
+
+def voice_complete(project: VideoProject) -> bool:
+    """Озвучка готова: есть файл на весь ролик или у каждой главы своё аудио."""
+    m = project.manifest
+    if m.voiceover_file and project.path(m.voiceover_file).is_file():
+        return True
+    return bool(m.chapters) and all(
+        c.audio_file and project.path(c.audio_file).is_file() for c in m.chapters
+    )
 
 
 def audio_file(index: int) -> str:
@@ -217,10 +227,13 @@ def voice_chapters(
     m = project.manifest
     ready = [c for c in m.chapters if c.script_file and project.path(c.script_file).is_file()]
     if not ready:
-        raise TTSError("Нет текстов глав: сначала выполните `youtubum script chapters`")
+        raise VoiceError(
+            "Нет текстов глав: сначала выполните `youtubum script chapters` "
+            "или загрузите готовую озвучку (`youtubum voice import`)"
+        )
     wanted = set(only) if only else None
     if wanted and (missing := wanted - {c.index for c in ready}):
-        raise TTSError(f"У частей {sorted(missing)} нет текста")
+        raise VoiceError(f"У частей {sorted(missing)} нет текста")
 
     project.set_stage(Stage.VOICE, "running")
     voiced: list[int] = []
@@ -248,12 +261,15 @@ def voice_chapters(
                     pcm += silence(PAUSE_BETWEEN_CHUNKS)
                 pcm += piece
             rel = audio_file(ch.index)
+            for old in project.path("audio").glob(f"ch{ch.index:02d}.*"):
+                old.unlink()  # прежняя версия, например загруженный mp3
             write_wav(project.path(rel), bytes(pcm))
             for stale in project.path(PARTS_DIR).glob(f"ch{ch.index:02d}_*.wav"):
                 if stale not in used:
                     stale.unlink()
             ch.audio_file = rel
             ch.audio_duration = round(pcm_duration(bytes(pcm)), 2)
+            ch.audio_source = "tts"
             project.save()
             voiced.append(ch.index)
             on_progress(f"Часть {ch.index} озвучена: {ch.audio_duration / 60:.1f} мин")
@@ -261,6 +277,5 @@ def voice_chapters(
         project.set_stage(Stage.VOICE, "failed", str(exc))
         raise
     m.tts_voice = speaker.voice
-    all_done = all(c.audio_file and project.path(c.audio_file).is_file() for c in m.chapters)
-    project.set_stage(Stage.VOICE, "done" if all_done else "pending")
+    project.set_stage(Stage.VOICE, "done" if voice_complete(project) else "pending")
     return voiced

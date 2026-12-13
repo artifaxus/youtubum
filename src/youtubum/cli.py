@@ -21,6 +21,7 @@ from youtubum.core.prompts import (
     PromptRegistry,
 )
 from youtubum.script_generator.cli import app as script_app
+from youtubum.voiceover.cli import app as voice_app
 
 app = typer.Typer(help="YouTubum — производство YouTube-видео.", no_args_is_help=True)
 project_app = typer.Typer(help="Папки видео (project.json).", no_args_is_help=True)
@@ -28,6 +29,7 @@ prompts_app = typer.Typer(help="Реестр промптов плана и гл
 app.add_typer(project_app, name="project")
 app.add_typer(prompts_app, name="prompts")
 app.add_typer(script_app, name="script")
+app.add_typer(voice_app, name="voice")
 
 
 def _registry() -> PromptRegistry:
