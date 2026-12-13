@@ -1,4 +1,5 @@
 """script-generator: план → главы сценария (Claude) → озвучка глав (Gemini TTS).
 
-Ещё не реализован. Пишет в script/ и audio/, отмечает этапы plan, script, voice.
+Читает project.json, пишет script/plan.md, script/plan.json, script/chNN.md,
+audio/chNN.wav и отмечает этапы plan, script, voice. Команды: `youtubum script ...`.
 """

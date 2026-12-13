@@ -20,12 +20,14 @@ from youtubum.core.prompts import (
     PromptError,
     PromptRegistry,
 )
+from youtubum.script_generator.cli import app as script_app
 
 app = typer.Typer(help="YouTubum — производство YouTube-видео.", no_args_is_help=True)
 project_app = typer.Typer(help="Папки видео (project.json).", no_args_is_help=True)
 prompts_app = typer.Typer(help="Реестр промптов плана и главы.", no_args_is_help=True)
 app.add_typer(project_app, name="project")
 app.add_typer(prompts_app, name="prompts")
+app.add_typer(script_app, name="script")
 
 
 def _registry() -> PromptRegistry:
