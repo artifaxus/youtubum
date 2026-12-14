@@ -41,6 +41,9 @@ def probe(path: Path) -> MediaInfo:
         ],
         capture_output=True,
         text=True,
+        # ffmpeg пишет UTF-8; без этого Windows читает вывод в cp1251/cp1252 и падает
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )  # fmt: skip
     if result.returncode != 0:
@@ -70,7 +73,9 @@ def probe(path: Path) -> MediaInfo:
 def run(args: list[str], what: str) -> None:
     """Запустить ffmpeg; при ошибке — исключение с хвостом его вывода."""
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", *args]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
     if result.returncode != 0:
         tail = "\n".join(result.stderr.strip().splitlines()[-8:])
         raise MontageError(f"FFmpeg не справился ({what}):\n{tail}")

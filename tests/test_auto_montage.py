@@ -170,9 +170,13 @@ def test_pick_music():
 # --- монтажные проекты -------------------------------------------------------------------
 
 
-def test_file_url():
-    assert file_url(Path("/tmp/папка/a b.mp4")).startswith("file://localhost/tmp/")
-    assert "%20" in file_url(Path("/tmp/a b.mp4"))
+def test_file_url(tmp_path):
+    url = file_url(tmp_path / "папка" / "a b.mp4")
+    # на Windows путь с буквой диска: file://localhost/C:/… — так пишет сам Premiere
+    root = tmp_path.resolve().as_posix()
+    assert url.startswith("file://localhost/" + root.lstrip("/").split("/")[0])
+    assert url.endswith("/%D0%BF%D0%B0%D0%BF%D0%BA%D0%B0/a%20b.mp4")
+    assert "\\" not in url
 
 
 def test_nle_projects(project, tmp_path):
@@ -284,7 +288,8 @@ def test_make_montage_end_to_end(real_project):
     assert abs(probe(edit / "voice.wav").duration - expected) < 0.05
     total = sum(probe(edit / "clips" / c).duration for c in clips)
     assert abs(total - expected) < 0.15
-    assert (p.path("render/youtube-chapters.txt")).read_text().startswith("0:00 Один")
+    chapters = p.path("render/youtube-chapters.txt").read_text(encoding="utf-8")
+    assert chapters.startswith("0:00 Один")
 
     # повторная сборка берёт готовые отрезки из кэша
     seg = p.path("render/segments/0001.mp4")

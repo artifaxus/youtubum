@@ -42,6 +42,9 @@ def audio_duration(path: Path) -> float:
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
         capture_output=True,
         text=True,
+        # ffmpeg пишет UTF-8; без этого Windows читает вывод в cp1251/cp1252 и падает
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     try:

@@ -77,6 +77,9 @@ def ffprobe(path: Path) -> dict:
         check=True,
         capture_output=True,
         text=True,
+        # ffmpeg пишет UTF-8; без этого Windows читает вывод в cp1251/cp1252 и падает
+        encoding="utf-8",
+        errors="replace",
     ).stdout
     return json.loads(out)
 
@@ -89,6 +92,9 @@ def mean_volume(path: Path, start: float = 0.0, duration: float | None = None) -
          "-af", "volumedetect", "-vn", "-f", "null", "-"],
         capture_output=True,
         text=True,
+        # ffmpeg пишет UTF-8; без этого Windows читает вывод в cp1251/cp1252 и падает
+        encoding="utf-8",
+        errors="replace",
     )  # fmt: skip
     line = next(ln for ln in r.stderr.splitlines() if "mean_volume" in ln)
     return float(line.split("mean_volume:")[1].split("dB")[0])
