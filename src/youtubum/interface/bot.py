@@ -43,8 +43,11 @@ from telegram.ext import (
 )
 
 from youtubum.core.config import Settings
+from youtubum.core.envfile import default_env_file
 from youtubum.core.project import ProjectError, VideoProject, mark_user_topic
 from youtubum.core.prompts import PromptError, PromptRegistry
+from youtubum.core.tools import TOOLS, env_value, set_tools, status_lines
+from youtubum.core.tools import apply as apply_tools
 from youtubum.media_picker.picker import (
     IMAGE_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -77,6 +80,8 @@ from .jobs import Job, JobError, JobManager, JobState
 from .pipeline import (
     ACTIONS,
     build_steps,
+    describe,
+    disabled_message,
     human_size,
     minutes,
     missing_requirements,
@@ -133,10 +138,15 @@ HELP = """YouTubum — делаю ролики по шагам.
   например «3», или «весь» — для всего ролика
 • кадр одной сцены — фото или видео с подписью «3.7» (часть.сцена); номера: /scenes
 
+/tools — включить или выключить инструменты (без ключа Claude — выключите сценарий)
 /text — прислать сценарий одним файлом
 /jobs — что сейчас выполняется
 /cancel — остановить задачу текущего ролика
 /id — ваш Telegram id"""
+
+NICHE_OFF = (
+    "Анализ ниш выключен. Задайте тему сами: /new Название или /topic Тема.\nВключить снова: /tools"
+)
 
 COMMANDS = [
     BotCommand("niche", "Подобрать тему (анализ ниш)"),
@@ -153,6 +163,7 @@ COMMANDS = [
     BotCommand("topic", "Задать тему вручную"),
     BotCommand("paste", "Вставить свой сценарий текстом"),
     BotCommand("scenes", "Сцены и их номера"),
+    BotCommand("tools", "Включить или выключить инструменты"),
     BotCommand("jobs", "Что выполняется"),
     BotCommand("cancel", "Остановить задачу"),
     BotCommand("help", "Помощь"),
@@ -181,8 +192,8 @@ class YouTubumBot:
             cwd=cwd or Path.cwd(),
             on_update=self._on_job_update,
             on_finish=self._on_job_finish,
-            # дочерние команды должны видеть ту же папку данных, что и бот
-            env={**os.environ, "YOUTUBUM_HOME": str(settings.home)},
+            # дочерние команды должны видеть ту же папку данных и те же инструменты, что и бот
+            env={**os.environ, "YOUTUBUM_HOME": str(settings.home), **tool_env(settings)},
         )
         self._status_msgs: dict[int, Message] = {}
         self._status_text: dict[int, str] = {}
@@ -230,6 +241,7 @@ class YouTubumBot:
             "done": self.cmd_done,
             "scenes": self.cmd_scenes,
             "niche": self.cmd_niche,
+            "tools": self.cmd_tools,
         }
         for name, handler in commands.items():
             app.add_handler(CommandHandler(name, handler))
@@ -323,10 +335,12 @@ class YouTubumBot:
         key = project_key(project.manifest.id)
         btn = {a: InlineKeyboardButton(ACTIONS[a].button, callback_data=f"run:{a}:{key}")
                for a in ACTIONS}  # fmt: skip
-        rows = [
-            [btn["all"]],
-            [btn["script"], btn["voice"]],
-            [btn["media"], btn["montage"]],
+        # кнопки выключенных инструментов не показываем
+        stages = [btn[a] for a in ("script", "voice", "media") if self.settings.tool_enabled(a)]
+        stages.append(btn["montage"])
+        rows = [[btn["all"]]]
+        rows += [stages[i : i + 2] for i in range(0, len(stages), 2)]
+        rows += [
             [btn["export"], InlineKeyboardButton("📄 Текст", callback_data=f"text:{key}")],
             [InlineKeyboardButton("🔄 Обновить", callback_data=f"card:{key}")],
         ]
@@ -376,7 +390,8 @@ class YouTubumBot:
     async def _ask_plan(
         self, message: Message, context: ContextTypes.DEFAULT_TYPE, title: str
     ) -> None:
-        plans = PromptRegistry(self.settings.prompts_dir).plans
+        script_on = self.settings.tool_enabled("script")
+        plans = PromptRegistry(self.settings.prompts_dir).plans if script_on else []
         context.user_data["new_title"] = title
         rows = []
         for p in plans:
@@ -384,7 +399,12 @@ class YouTubumBot:
             rows.append([InlineKeyboardButton(label, callback_data=f"new:{p.id}")])
         rows.append([InlineKeyboardButton("📄 Свой готовый сценарий", callback_data="new:+")])
         rows.append([InlineKeyboardButton("Отмена", callback_data="new:-")])
-        question = "по какому промпту плана писать сценарий?" if plans else "промптов плана нет."
+        if not script_on:
+            question = "генерация сценария выключена (/tools)."
+        elif plans:
+            question = "по какому промпту плана писать сценарий?"
+        else:
+            question = "промптов плана нет."
         await message.reply_text(
             f"«{title}»: {question}\nИли загрузите свой готовый сценарий.",
             reply_markup=InlineKeyboardMarkup(rows),
@@ -525,12 +545,16 @@ class YouTubumBot:
         self, message: Message, user_id: int, project: VideoProject, action: str
     ) -> None:
         a = ACTIONS[action]
+        off = disabled_message(action, self.settings)
+        if off:
+            await message.reply_text(off)
+            return
         missing = missing_requirements(action, self.settings, project)
         if missing:
             await message.reply_text(
                 f"Не могу запустить «{a.title}»: не хватает\n• "
                 + "\n• ".join(missing)
-                + "\n\nПосле правки .env перезапустите бота."
+                + "\n\nПосле правки .env перезапустите бота. Инструменты: /tools"
             )
             return
         job = Job(
@@ -538,12 +562,12 @@ class YouTubumBot:
             project_root=project.root,
             action=action,
             title=a.title,
-            steps=build_steps(action, project.root),
+            steps=build_steps(action, project.root, self.settings),
             chat_id=message.chat_id,
             user_id=user_id,
         )
         status = await message.reply_text(
-            f"🕓 {a.title} — «{project.manifest.title}»: {a.description}."
+            f"🕓 {a.title} — «{project.manifest.title}»: {describe(action, self.settings)}."
         )
         try:
             self.jobs.submit(job)
@@ -684,6 +708,10 @@ class YouTubumBot:
                 await msg.edit_text("Отменено.")
             else:
                 await self._create_project(msg, context, user_id, rest)
+            return
+
+        if kind == "tool":
+            await self._toggle_tool(q, rest)
             return
 
         if kind in ("nt", "nn", "ns", "nx"):
@@ -908,6 +936,9 @@ class YouTubumBot:
     # --- анализ ниш ----------------------------------------------------------------
 
     async def cmd_niche(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.settings.tool_enabled("niche"):
+            await update.effective_message.reply_text(NICHE_OFF)
+            return
         niche = " ".join(context.args or []).strip()
         if niche:
             await self._run_niche(update.effective_message, update.effective_user.id, niche)
@@ -921,6 +952,9 @@ class YouTubumBot:
     async def _run_niche(self, message: Message, user_id: int, niche: str) -> None:
         from youtubum.niche_analyzer.cli import run_find
 
+        if not self.settings.tool_enabled("niche"):
+            await message.reply_text(NICHE_OFF)
+            return
         if not self.settings.youtube_api_key:
             await message.reply_text(
                 "Для анализа ниш нужен YOUTUBE_API_KEY в .env (ключ YouTube Data API v3 из "
@@ -933,7 +967,8 @@ class YouTubumBot:
             return
         self._niche_busy.add(user_id)
         status = await message.reply_text(
-            f"🔎 Ищу темы в нише «{niche}»: популярные ролики, идеи Claude, "
+            f"🔎 Ищу темы в нише «{niche}»: популярные ролики, "
+            f"{_ideas_by(self.settings)}"
             "проверка каждой темы на YouTube. Обычно 1–2 минуты."
         )
         last: list[str] = []
@@ -1035,6 +1070,42 @@ class YouTubumBot:
         await self._send_card(msg, project)
 
     # --- свой сценарий -----------------------------------------------------------
+
+    # --- инструменты ----------------------------------------------------------------
+
+    def _tools_view(self) -> tuple[str, InlineKeyboardMarkup]:
+        text = (
+            "Инструменты до монтажа. Выключенный не требует ключа — этот шаг вы делаете сами.\n\n"
+            + "\n".join(status_lines(self.settings))
+        )
+        rows = []
+        for key, tool in TOOLS.items():
+            on = self.settings.tool_enabled(key)
+            label = f"{'⏸ Выключить' if on else '▶️ Включить'}: {tool.title}"
+            rows.append([InlineKeyboardButton(label, callback_data=f"tool:{key}")])
+        return text, InlineKeyboardMarkup(rows)
+
+    async def cmd_tools(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, keyboard = self._tools_view()
+        await update.effective_message.reply_text(text, reply_markup=keyboard)
+
+    async def _toggle_tool(self, q, key: str) -> None:
+        if key not in TOOLS:
+            await q.answer()
+            return
+        changes = {key: not self.settings.tool_enabled(key)}
+        try:
+            set_tools(default_env_file(), changes)
+        except OSError as exc:
+            await q.answer(f"Не удалось записать .env: {exc}", show_alert=True)
+            return
+        self.settings = apply_tools(self.settings, changes)
+        self.jobs.set_env(tool_env(self.settings))
+        state = "включён" if changes[key] else "выключен"
+        await q.answer(f"{TOOLS[key].title}: {state}")
+        text, keyboard = self._tools_view()
+        with contextlib.suppress(BadRequest):
+            await q.message.edit_text(text, reply_markup=keyboard)
 
     async def cmd_paste(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         project = await self._need_project(update)
@@ -1240,6 +1311,18 @@ def parse_scene_ref(caption: str | None) -> tuple[int, int] | None:
         return None
     chapter, scene = int(nums[0]), int(nums[1])
     return (chapter, scene) if chapter > 0 and scene > 0 else None
+
+
+def tool_env(settings: Settings) -> dict[str, str]:
+    """Флаги инструментов для дочерних команд (перекрывают и .env, и окружение)."""
+    return {t.env: env_value(settings.tool_enabled(k)) for k, t in TOOLS.items()}
+
+
+def _ideas_by(settings: Settings) -> str:
+    helper = settings.helper
+    if helper is None:
+        return "подсказки поиска, "
+    return f"идеи {helper.title()}, "
 
 
 def run_bot(settings: Settings) -> None:

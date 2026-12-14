@@ -331,7 +331,7 @@ def test_find_without_claude_uses_suggestions(yt):
     )  # fmt: skip
     assert [c.source for c in report.candidates] == ["suggest", "suggest"]
     assert report.candidates[0].topic == "Тайна курска"
-    assert any("ANTHROPIC_API_KEY" in w for w in report.warnings)
+    assert any("Claude или Gemini" in w for w in report.warnings)
     assert yt.count("search") == 2  # без Claude разведка не нужна
 
 

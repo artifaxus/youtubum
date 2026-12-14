@@ -105,6 +105,8 @@ def build_prompt(
 
 @dataclass
 class ClaudeIdeaWriter:
+    name = "Claude"
+
     model: str
     api_key: str | None = None
     effort: str = "medium"
@@ -138,6 +140,35 @@ class ClaudeIdeaWriter:
         parsed = response.parsed_output
         if parsed is None or not parsed.ideas:
             raise IdeaError("Claude не вернул ни одной темы")
+        return parsed.ideas[:count]
+
+
+class GeminiIdeaWriter:
+    """Идеи тем через Gemini — когда ключа Claude нет."""
+
+    name = "Gemini"
+
+    def __init__(self, model: str, api_key: str | None = None, effort: str = "medium"):
+        from youtubum.core.gemini_text import GeminiJSON
+
+        self._llm = GeminiJSON(model, api_key=api_key, effort=effort)
+
+    @property
+    def calls(self) -> int:
+        return self._llm.calls
+
+    def ideas(
+        self,
+        niche: str,
+        count: int,
+        videos: list[SeedVideo],
+        suggestions: list[str],
+        exclude: list[str],
+    ) -> list[Idea]:
+        prompt = build_prompt(niche, count, videos, suggestions, exclude)
+        parsed = self._llm.parse(prompt, IdeaList, IdeaError)
+        if not parsed.ideas:
+            raise IdeaError("Gemini не вернул ни одной темы")
         return parsed.ideas[:count]
 
 

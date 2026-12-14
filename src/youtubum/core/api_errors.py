@@ -49,7 +49,9 @@ def explain_claude(exc: Exception, model: str | None = None) -> str:
     return f"Claude отклонил запрос (HTTP {status}): {detail}"
 
 
-def explain_gemini(exc: Exception, model: str | None = None) -> str:
+def explain_gemini(
+    exc: Exception, model: str | None = None, setting: str = "YOUTUBUM_TTS_MODEL"
+) -> str:
     import httpx2
     from google.genai import errors
 
@@ -65,9 +67,7 @@ def explain_gemini(exc: Exception, model: str | None = None) -> str:
     if code in (401, 403) or (code == 400 and "api key" in detail.lower()):
         return "Gemini не принял ключ: проверьте GEMINI_API_KEY в .env"
     if code == 404:
-        return f"Модель {model or ''} не найдена: проверьте YOUTUBUM_TTS_MODEL в .env".replace(
-            "  ", " "
-        )
+        return f"Модель {model or ''} не найдена: проверьте {setting} в .env".replace("  ", " ")
     if code == 429:
         return "Исчерпана квота Gemini: подождите или проверьте лимиты ключа в Google AI Studio"
     if code >= 500:
@@ -87,7 +87,9 @@ def claude_errors(error: type[Exception], model: str | None = None) -> Iterator[
 
 
 @contextmanager
-def gemini_errors(error: type[Exception], model: str | None = None) -> Iterator[None]:
+def gemini_errors(
+    error: type[Exception], model: str | None = None, setting: str = "YOUTUBUM_TTS_MODEL"
+) -> Iterator[None]:
     """Ошибки SDK google-genai и сети → error(понятный текст)."""
     import httpx2
     from google.genai import errors
@@ -95,4 +97,4 @@ def gemini_errors(error: type[Exception], model: str | None = None) -> Iterator[
     try:
         yield
     except (errors.APIError, httpx2.HTTPError) as exc:
-        raise error(explain_gemini(exc, model)) from exc
+        raise error(explain_gemini(exc, model, setting)) from exc

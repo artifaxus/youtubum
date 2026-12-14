@@ -29,7 +29,7 @@ from typer.testing import CliRunner
 from youtubum.cli import app
 from youtubum.core.config import get_settings
 from youtubum.core.project import Stage, VideoProject
-from youtubum.interface.pipeline import build_steps
+from youtubum.interface.pipeline import build_steps, missing_requirements
 from youtubum.media_picker.sources import PexelsSource, PixabaySource, WikimediaSource
 
 pytestmark = pytest.mark.skipif(
@@ -203,10 +203,10 @@ def new_project(tmp_path: Path, title: str, *, with_prompts: bool = True) -> Pat
     return Path(cli(*args).strip().splitlines()[-1])
 
 
-def run_bot_steps(action: str, root: Path) -> list[str]:
+def run_bot_steps(action: str, root: Path, settings=None) -> list[str]:
     """Выполнить шаги действия бота так же, как бот, только в этом процессе."""
     skipped = []
-    for step in build_steps(action, root):
+    for step in build_steps(action, root, settings):
         reason = step.when() if step.when else None
         if reason:
             skipped.append(step.title)
@@ -451,6 +451,64 @@ def test_ready_script_with_one_imported_chapter(env, server, tmp_path, assets, m
     # «Для монтажа» без MP4 работает и после сборки
     cli("montage", "export", root)
     assert (root / "render" / "edit" / "premiere.xml").is_file()
+
+
+def test_without_claude_script_off(env, server, tmp_path, assets, monkeypatch):
+    """Нет ключа Claude: генерация сценария выключена, свой сценарий, озвучка и
+    раскадровка — через Gemini. Claude не вызывается ни разу."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("YOUTUBUM_TOOL_SCRIPT", "off")
+    get_settings.cache_clear()
+    settings = get_settings()
+    assert settings.helper == "gemini"
+
+    root = new_project(tmp_path, "Без Claude", with_prompts=False)
+    script = tmp_path / "script.md"
+    script.write_text(READY_SCRIPT, encoding="utf-8")
+    cli("script", "import", root, script)
+    project = VideoProject.load(root)
+    assert missing_requirements("all", settings, project) == []
+    assert [s.title for s in build_steps("all", root, settings)] == ["Озвучка", "Кадры", "Монтаж"]
+    run_bot_steps("all", root, settings)
+
+    assert not server.paths("/v1/messages")
+    plans = [c for c in server.paths("/v1beta/") if f"/{settings.gemini_text_model}:" in c.path]
+    assert plans and all(
+        c.body["generationConfig"]["responseMimeType"] == "application/json" for c in plans
+    )
+    m = VideoProject.load(root).manifest
+    assert all(c.media for c in m.chapters)
+    check_render(root, music=True)
+
+
+def test_only_montage_on_dark_background(env, server, tmp_path, assets, monkeypatch):
+    """Все инструменты выключены и ключей нет: свой сценарий + своя озвучка → ролик
+    на тёмном фоне, ни одного обращения к API."""
+    for key in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY"):
+        monkeypatch.delenv(key)
+    for tool in ("NICHE", "SCRIPT", "VOICE", "MEDIA"):
+        monkeypatch.setenv(f"YOUTUBUM_TOOL_{tool}", "off")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    root = new_project(tmp_path, "Только монтаж", with_prompts=False)
+    project = VideoProject.load(root)
+    missing = missing_requirements("all", settings, project)
+    assert any("свой сценарий" in m for m in missing)
+    script = tmp_path / "script.md"
+    script.write_text(READY_SCRIPT, encoding="utf-8")
+    cli("script", "import", root, script)
+    assert any("своя озвучка" in m for m in missing_requirements("all", settings, project))
+    cli("voice", "import", root, assets["voiceover.mp3"])
+    project = VideoProject.load(root)
+    assert missing_requirements("all", settings, project) == []
+    assert [s.title for s in build_steps("all", root, settings)] == ["Монтаж"]
+    run_bot_steps("all", root, settings)
+
+    assert not server.calls
+    assert (root / "media" / "background.png").is_file()
+    result = check_render(root, music=True)
+    assert result["shots"] == 3  # по фону на часть
 
 
 def test_api_errors_are_readable(env, server, tmp_path, monkeypatch):

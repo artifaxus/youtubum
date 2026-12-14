@@ -12,6 +12,8 @@ from youtubum.core.envfile import env_files
 
 DEFAULT_LLM_MODEL = "claude-sonnet-5-5"
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
+# Текстовая модель Gemini для вспомогательных шагов (раскадровка, идеи тем), если нет Claude
+DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.8-flash"
 DEFAULT_TTS_VOICE = "Iapetus"
 DEFAULT_WORDS_PER_MINUTE = 130  # темп спокойного русского дикторского чтения
 
@@ -20,6 +22,20 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     home: Path = Field(default=Path("~/.youtubum"), alias="YOUTUBUM_HOME")
+
+    # Инструменты до монтажа: on — работает сам, off — вместо него свой вариант
+    # (тема через /topic, свой сценарий, своя озвучка, ролик без подбора кадров).
+    # Ключ выключенного инструмента не нужен. Монтаж выключить нельзя.
+    tool_niche: bool = Field(default=True, alias="YOUTUBUM_TOOL_NICHE")
+    tool_script: bool = Field(default=True, alias="YOUTUBUM_TOOL_SCRIPT")
+    tool_voice: bool = Field(default=True, alias="YOUTUBUM_TOOL_VOICE")
+    tool_media: bool = Field(default=True, alias="YOUTUBUM_TOOL_MEDIA")
+    # Кто делает вспомогательные шаги (раскадровка, идеи тем): auto — Claude, если есть
+    # ключ, иначе Gemini; claude или gemini — только он
+    helper_llm: str = Field(default="auto", alias="YOUTUBUM_HELPER_LLM")
+    gemini_text_model: str = Field(
+        default=DEFAULT_GEMINI_TEXT_MODEL, alias="YOUTUBUM_GEMINI_TEXT_MODEL"
+    )
 
     llm_model: str = Field(default=DEFAULT_LLM_MODEL, alias="YOUTUBUM_LLM_MODEL")
     tts_model: str = Field(default=DEFAULT_TTS_MODEL, alias="YOUTUBUM_TTS_MODEL")
@@ -98,6 +114,30 @@ class Settings(BaseSettings):
         if v is None or not str(v).strip():
             v = "~/.youtubum"
         return Path(str(v).strip()).expanduser()
+
+    @field_validator("tool_niche", "tool_script", "tool_voice", "tool_media", mode="before")
+    @classmethod
+    def _tool_flag(cls, v: object) -> object:
+        # пустое значение в .env — «по умолчанию включён»; «вкл/выкл» тоже понимаем
+        if v is None:
+            return True
+        text = str(v).strip().lower()
+        return {"": True, "вкл": True, "да": True, "выкл": False, "нет": False}.get(text, v)
+
+    def tool_enabled(self, tool: str) -> bool:
+        return bool(getattr(self, f"tool_{tool}"))
+
+    @property
+    def helper(self) -> str | None:
+        """Кто делает раскадровку и идеи тем: "claude", "gemini" или None (нет ключей)."""
+        claude = bool(self.anthropic_api_key and self.anthropic_api_key.get_secret_value())
+        gemini = bool(self.gemini_api_key and self.gemini_api_key.get_secret_value())
+        choice = self.helper_llm.strip().lower()
+        if choice == "claude":
+            return "claude" if claude else None
+        if choice == "gemini":
+            return "gemini" if gemini else None
+        return "claude" if claude else "gemini" if gemini else None
 
     @property
     def prompts_dir(self) -> Path:
