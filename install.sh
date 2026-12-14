@@ -3,7 +3,9 @@
 #
 #   bash install.sh
 #
-# Что делает: ставит Python 3.12+ и FFmpeg (через Homebrew / apt / dnf / pacman / zypper),
+# Что делает: ставит Python 3.12+ (Homebrew / apt / dnf / pacman / zypper; на Mac без
+# Homebrew — установщик с python.org) и FFmpeg (на Mac — готовая сборка, в Linux — пакет,
+# а если не вышло — готовая сборка; медленный сервер меняется на запасной),
 # создаёт окружение .venv и ставит туда YouTubum, по шагам спрашивает ключи и пишет их
 # в .env, создаёт папки данных и ярлык «YouTubum — бот». Повторный запуск безопасен:
 # обновит зависимости и спросит только то, что ещё не заполнено.
@@ -45,6 +47,91 @@ ask_yes() {  # ask_yes "Вопрос" → 0, если да (с --yes — все�
   [ "$ASSUME_YES" = 1 ] && return 0
   local reply; read -r -p "    $1 [Д/н] " reply || reply=""
   case "$reply" in [nNнН]*) return 1 ;; *) return 0 ;; esac
+}
+
+# --- скачивание с запасными серверами ---------------------------------------------------
+PY_FALLBACK_VERSION="3.14.11"  # для установщика с python.org (у 3.13 их больше не выпускают)
+FFMPEG_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/youtubum/ffmpeg"
+[ -x "$FFMPEG_HOME/bin/ffmpeg" ] && export PATH="$FFMPEG_HOME/bin:$PATH"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+# fetch ФАЙЛ МИН_КБ/с АДРЕС... — скачать с первого сервера, который отдаёт файл достаточно
+# быстро. Сервер, который 30 секунд подряд медленнее МИН_КБ/с, бросаем и берём следующий;
+# если медленные все — второй круг с любой скоростью (бросаем только зависший).
+fetch() {
+  local out="$1" min="$2" url limit secs code
+  shift 2
+  for limit in "$min:30" "10:60"; do
+    secs="${limit#*:}"; limit="${limit%%:*}"
+    [ "$limit" = 10 ] && warn "Все серверы медленные или недоступны — пробую ещё раз при любой скорости (прервать: Ctrl+C)."
+    for url in "$@"; do
+      echo "    Скачиваю: $url"
+      code=0
+      curl -fL --progress-bar --connect-timeout 20 --speed-limit $((limit * 1024)) --speed-time "$secs" \
+        -A YouTubum-installer -o "$out" "$url" || code=$?
+      [ "$code" = 0 ] && return 0
+      if [ "$code" = 28 ]; then warn "слишком медленно (меньше $limit КБ/с) — беру другой сервер."
+      else warn "не скачалось (код curl $code) — беру другой сервер."; fi
+    done
+  done
+  rm -f "$out"
+  return 1
+}
+
+# Готовая сборка FFmpeg (ffmpeg.martin-riedl.de: macOS и Linux, x86-64 и ARM, с libx264)
+# в ~/.local/share/youtubum/ffmpeg/bin. YouTubum находит её сам, PATH трогать не нужно.
+install_ffmpeg_static() {
+  local os arch tool url final want tmp bin
+  command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || { warn "Нужны curl и unzip."; return 1; }
+  case "$PLATFORM" in mac) os=macos ;; *) os=linux ;; esac
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    arm64|aarch64) arch=arm64 ;;
+    *) warn "Нет готовой сборки FFmpeg для процессора $(uname -m)."; return 1 ;;
+  esac
+  tmp="$(mktemp -d)"
+  mkdir -p "$FFMPEG_HOME/bin"
+  for tool in ffmpeg ffprobe; do
+    url="https://ffmpeg.martin-riedl.de/redirect/latest/$os/$arch/release/$tool.zip"
+    # настоящий адрес архива: рядом с ним лежит его контрольная сумма
+    final="$(curl -fsL -r 0-0 -o /dev/null -w '%{url_effective}' --connect-timeout 20 "$url" || true)"
+    [ -n "$final" ] || final="$url"
+    fetch "$tmp/$tool.zip" 200 "$final" || { rm -rf "$tmp"; return 1; }
+    want="$(curl -fsL --connect-timeout 20 "$final.sha256" 2>/dev/null | grep -oE '[0-9a-fA-F]{64}' | head -1 || true)"
+    if [ -n "$want" ] && [ "$(sha256_of "$tmp/$tool.zip")" != "$(printf '%s' "$want" | tr 'A-F' 'a-f')" ]; then
+      warn "Архив $tool пришёл повреждённым (не совпала контрольная сумма)."
+      rm -rf "$tmp"; return 1
+    fi
+    unzip -oq "$tmp/$tool.zip" -d "$tmp/$tool" || { rm -rf "$tmp"; return 1; }
+    bin="$(find "$tmp/$tool" -type f -name "$tool" | head -1)"
+    [ -n "$bin" ] || { warn "В архиве нет $tool."; rm -rf "$tmp"; return 1; }
+    cp "$bin" "$FFMPEG_HOME/bin/$tool" && chmod 755 "$FFMPEG_HOME/bin/$tool"
+  done
+  rm -rf "$tmp"
+  "$FFMPEG_HOME/bin/ffmpeg" -hide_banner -version >/dev/null 2>&1 || { warn "Скачанный FFmpeg не запускается."; return 1; }
+  export PATH="$FFMPEG_HOME/bin:$PATH"
+}
+
+# Python с python.org для Mac без Homebrew. Пакет проверяется по подписи
+# Python Software Foundation, поэтому зеркалу доверять не нужно.
+install_python_pkg_mac() {
+  local v="$PY_FALLBACK_VERSION" file pkg
+  file="python-$v-macos11.pkg"
+  pkg="$(mktemp -d)/$file"
+  fetch "$pkg" 200 "https://www.python.org/ftp/python/$v/$file" \
+    "https://registry.npmmirror.com/-/binary/python/$v/$file" \
+    "https://mirrors.huaweicloud.com/python/$v/$file" || return 1
+  if ! pkgutil --check-signature "$pkg" 2>/dev/null | grep -q "Python Software Foundation"; then
+    warn "У скачанного установщика Python неверная подпись — не запускаю."
+    return 1
+  fi
+  warn "Установщик Python спросит пароль от Mac."
+  sudo installer -pkg "$pkg" -target / || return 1
+  export PATH="/Library/Frameworks/Python.framework/Versions/${v%.*}/bin:$PATH"
 }
 
 OS="$(uname -s)"
@@ -103,7 +190,8 @@ py_ok() {  # py_ok КОМАНДА → 0, если это Python 3.12+ с мод�
 
 find_python() {
   local c
-  for c in python3.13 python3.12 python3.14 python3 python; do
+  for c in python3.13 python3.12 python3.14 python3 python \
+      "/Library/Frameworks/Python.framework/Versions/${PY_FALLBACK_VERSION%.*}/bin/python3"; do
     if command -v "$c" >/dev/null 2>&1 && py_ok "$c"; then command -v "$c"; return 0; fi
   done
   if [ "$PLATFORM" = mac ] && command -v brew >/dev/null 2>&1; then
@@ -120,7 +208,12 @@ PYTHON="$(find_python || true)"
 if [ -z "$PYTHON" ] && [ "$NO_SYSTEM" = 0 ]; then
   warn "Подходящий Python не найден — ставлю."
   if [ "$PLATFORM" = mac ]; then
-    ensure_brew && brew install python@3.13 || true
+    if command -v brew >/dev/null 2>&1; then
+      brew install python@3.13 || true
+    elif ask_yes "Поставить Python $PY_FALLBACK_VERSION с python.org (быстро, без Homebrew)?"; then
+      install_python_pkg_mac || warn "С python.org поставить не вышло."
+    fi
+    if [ -z "$(find_python || true)" ]; then ensure_brew && brew install python@3.13 || true; fi
   else
     linux_install python || warn "Не нашёл apt, dnf, pacman или zypper."
   fi
@@ -142,11 +235,20 @@ elif [ "$NO_SYSTEM" = 1 ]; then
   warn "FFmpeg не найден, пропускаю (--no-system). Без него не будет монтажа."
 else
   if [ "$PLATFORM" = mac ]; then
-    if ensure_brew; then brew install ffmpeg || warn "brew не смог поставить FFmpeg"; fi
+    # готовая сборка: два архива по ~25 МБ вместо Homebrew с сотней зависимостей
+    install_ffmpeg_static || { warn "Готовая сборка не скачалась — пробую Homebrew."
+      if ensure_brew; then brew install ffmpeg || warn "brew не смог поставить FFmpeg"; fi; }
   else
-    linux_install ffmpeg || warn "Не смог поставить FFmpeg: поставьте пакет ffmpeg вручную."
+    if ! linux_install ffmpeg; then
+      warn "Пакет ffmpeg поставить не вышло — качаю готовую сборку."
+      install_ffmpeg_static || true
+    elif command -v ffmpeg >/dev/null 2>&1 && ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264; then
+      # например, ffmpeg-free в Fedora: без H.264 монтаж не соберётся
+      warn "В пакетном FFmpeg нет кодека H.264 — качаю готовую сборку."
+      install_ffmpeg_static || true
+    fi
   fi
-  if command -v ffmpeg >/dev/null 2>&1; then ok "установлен: $(command -v ffmpeg)"
+  if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then ok "установлен: $(command -v ffmpeg)"
   else warn "FFmpeg так и не найден. Без него не будет монтажа; бот подскажет."; fi
 fi
 
