@@ -160,6 +160,27 @@ def _yes_no(question: str, default: bool) -> bool:
         typer.echo("  Ответьте «д» (да) или «н» (нет).")
 
 
+ACCESS_LIST = "TELEGRAM_ALLOWED_USERS"
+BOTFATHER_FLAG = "TELEGRAM_BOTFATHER_ACCESS"
+
+
+def _truthy(value: str) -> bool:
+    return strip_quotes(value).strip().lower() in YES | {"true"}
+
+
+def ask_botfather(current: bool) -> bool:
+    """Спросить, включено ли ограничение доступа в BotFather."""
+    typer.secho("\nКто может пользоваться ботом", bold=True)
+    typer.echo(
+        "  Telegram умеет сам не пускать чужих: в @BotFather откройте своего бота →\n"
+        "  Bot Settings → Access → включите Restrict bot usage и добавьте друзей в\n"
+        "  Allowed users. Тогда бот отвечает только вам и им.\n"
+        "  Проверить, что это включено, YouTubum не может: если ограничение потом\n"
+        "  выключить, бот начнёт отвечать любому."
+    )
+    return _yes_no("Вы включили Restrict bot usage в BotFather?", current)
+
+
 def current_tools(values: dict[str, str]) -> dict[str, bool]:
     """Флаги инструментов из .env; не заданный — включён."""
     from youtubum.core.tools import OFF_WORDS, TOOLS
@@ -205,9 +226,22 @@ def ask_keys(env_path: Path, only_missing: bool = False) -> dict[str, str]:
         if spec.tools and not any(flags[t] for t in spec.tools):
             continue  # все инструменты этого ключа выключены
         value = current.get(spec.name, "")
-        if only_missing and value:
-            continue
         required = spec.required or any(flags[t] for t in spec.required_for)
+        if spec.name == ACCESS_LIST:
+            botfather = _truthy(current.get(BOTFATHER_FLAG, ""))
+            if only_missing and (value or botfather):
+                continue
+            answer = ask_botfather(botfather)
+            if answer != botfather or BOTFATHER_FLAG not in current:
+                updates[BOTFATHER_FLAG] = "true" if answer else "false"
+            required = not answer
+            if answer:
+                typer.echo(
+                    "  Список id ниже можно пропустить. Если заполнить, бот пустит только тех,\n"
+                    "  кто есть и в BotFather, и в этом списке (второй замок)."
+                )
+        elif only_missing and value:
+            continue
         new = _ask(spec, value, required)
         if new is not None and new != value:
             updates[spec.name] = new

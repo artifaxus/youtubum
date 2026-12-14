@@ -30,6 +30,19 @@ def parse_allowed_users(raw: str) -> frozenset[int]:
     return frozenset(ids)
 
 
+def access_mode(allowed: frozenset[int], botfather: bool) -> str:
+    """Кто проходит к боту.
+
+    list — только id из TELEGRAM_ALLOWED_USERS (если ещё и BotFather ограничивает —
+    нужно пройти оба); botfather — все, кого пропустил Telegram: владелец включил
+    ограничение в BotFather (Bot Settings → Access → Restrict bot usage); none —
+    никто: не задано ни то, ни другое.
+    """
+    if allowed:
+        return "list"
+    return "botfather" if botfather else "none"
+
+
 class BotState:
     """Какой ролик сейчас выбран у каждого пользователя (bot_state.json в YOUTUBUM_HOME)."""
 

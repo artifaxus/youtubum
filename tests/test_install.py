@@ -90,6 +90,7 @@ def test_setup_writes_keys_and_creates_dirs(env, tmp_path):
     answers = "\n".join(
         [
             TOKEN,
+            "",  # ограничение в BotFather — нет (по умолчанию)
             "111, 222",
             "",
             "",
@@ -119,7 +120,7 @@ def test_setup_only_missing_and_bad_value_retry(env):
     env.parent.mkdir(parents=True)
     env.write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\nANTHROPIC_API_KEY=sk-ant-old\n", encoding="utf-8")
     # спрашивает только пустые: allowed users (сначала с ошибкой → «нет» → заново), потом Gemini…
-    answers = "\n".join(["@friend", "n", "333", "", "", "", "", "", "", "", ""]) + "\n"
+    answers = "\n".join(["н", "@friend", "n", "333", "", "", "", "", "", "", "", ""]) + "\n"
     res = CliRunner().invoke(app, ["setup", "--only-missing"], input=answers)
     assert res.exit_code == 0, res.output
     assert "Токен Telegram-бота" not in res.output
@@ -127,6 +128,39 @@ def test_setup_only_missing_and_bad_value_retry(env):
     values = read_env(env)
     assert values["TELEGRAM_ALLOWED_USERS"] == "333"
     assert values["ANTHROPIC_API_KEY"] == "sk-ant-old"
+    assert values["TELEGRAM_BOTFATHER_ACCESS"] == "false"
+
+
+def test_setup_botfather_access_makes_list_optional(env):
+    env.parent.mkdir(parents=True)
+    env.write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\nANTHROPIC_API_KEY=sk-ant-old\n", encoding="utf-8")
+    # «да» на вопрос про BotFather → список id можно пропустить (Enter), остальное — тоже
+    answers = "д\n" + "\n" * 20
+    res = CliRunner().invoke(app, ["setup", "--only-missing"], input=answers)
+    assert res.exit_code == 0, res.output
+    assert "Restrict bot usage" in res.output
+    values = read_env(env)
+    assert values["TELEGRAM_BOTFATHER_ACCESS"] == "true"
+    assert not values.get("TELEGRAM_ALLOWED_USERS")
+    get_settings.cache_clear()
+    access = doctor.check_access(get_settings())
+    assert access.status == "ok" and "любому" in access.detail
+
+    # повторный --only-missing больше не спрашивает про доступ
+    res = CliRunner().invoke(app, ["setup", "--only-missing"], input="\n" * 20)
+    assert res.exit_code == 0, res.output
+    assert "Restrict bot usage" not in res.output
+
+
+def test_check_access_modes(tmp_path):
+    def make(**kw):
+        return Settings(YOUTUBUM_HOME=str(tmp_path), _env_file=None, **kw)
+
+    none = doctor.check_access(make())
+    assert none.status == "fail" and "BotFather" in none.hint
+    both = doctor.check_access(make(TELEGRAM_ALLOWED_USERS="1", TELEGRAM_BOTFATHER_ACCESS="true"))
+    assert both.status == "ok" and "BotFather" in both.detail
+    assert doctor.check_access(make(TELEGRAM_ALLOWED_USERS="1,2")).detail.startswith("2 чел.")
 
 
 def test_setup_no_input(env):
@@ -355,3 +389,16 @@ def test_prompts_import_cli(env, tmp_path):
     res = CliRunner().invoke(app, ["prompts", "import", str(folder)])
     assert res.exit_code == 0, res.output
     assert "Загружено промптов: 2" in res.output
+
+
+def test_texts_command(env, tmp_path):
+    res = CliRunner().invoke(app, ["texts", "--no-open"])
+    assert res.exit_code == 0, res.output
+    path = tmp_path / "home" / "bot_texts.toml"
+    assert path.is_file() and str(path) in res.output.replace("\n", "")
+    path.write_text("help = '''\nсломано", encoding="utf-8")
+    bad = CliRunner().invoke(app, ["texts", "--no-open"])
+    assert bad.exit_code == 1 and "ошибка" in bad.output
+    get_settings.cache_clear()
+    titles = {c.title: c for c in doctor.run_checks(get_settings())}
+    assert titles["Тексты бота"].status == "warn"

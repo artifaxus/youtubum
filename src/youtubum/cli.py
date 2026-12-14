@@ -1,4 +1,4 @@
-"""Общий CLI: `youtubum project ...`, `youtubum prompts ...`, `youtubum bot`,
+"""Общий CLI: `youtubum project ...`, `youtubum prompts ...`, `youtubum bot`, `youtubum texts`,
 `youtubum setup` и `youtubum doctor`.
 
 Модули по мере появления добавляют сюда свои группы команд
@@ -338,6 +338,51 @@ def doctor(
 
 
 # --- bot -------------------------------------------------------------------
+
+
+@app.command("texts")
+def texts(
+    no_open: Annotated[
+        bool, typer.Option("--no-open", help="Не открывать файл, только показать, где он")
+    ] = False,
+) -> None:
+    """Поменять тексты сообщений бота: создаёт (или дополняет) файл и открывает его."""
+    import subprocess
+    import sys
+
+    from youtubum.interface.texts import FILE_NAME, TextsError, ensure_file, load_overrides
+
+    path = get_settings().home / FILE_NAME
+    existed = path.is_file()
+    try:
+        added = ensure_file(path)
+        changed = load_overrides(path)
+    except (TextsError, OSError) as exc:
+        _fail(
+            ValueError(
+                f"в файле текстов ошибка — бот пока пишет прежние тексты.\n{exc}\n"
+                "Обычно это пропущенные три апострофа ''' в конце текста."
+            )
+        )
+        return
+    typer.echo(f"Тексты бота: {path}")
+    if not existed:
+        typer.echo("Файл создан: в нём все тексты бота, правьте любые.")
+    elif added:
+        typer.echo(f"Дописаны новые тексты: {len(added)}")
+    typer.echo(f"Своих текстов сейчас: {len(changed)}")
+    typer.echo(
+        "Сохраните файл — бот подхватит изменения сам (меню команд — после перезапуска бота)."
+    )
+    if no_open:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["notepad.exe", str(path)])
+        else:
+            typer.launch(str(path), locate=False)
+    except OSError as exc:
+        typer.echo(f"Не получилось открыть файл ({exc}) — откройте его вручную.")
 
 
 @app.command("bot")

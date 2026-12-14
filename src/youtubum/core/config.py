@@ -99,6 +99,10 @@ class Settings(BaseSettings):
     youtube_api_key: SecretStr | None = Field(default=None, alias="YOUTUBE_API_KEY")
     telegram_bot_token: SecretStr | None = Field(default=None, alias="TELEGRAM_BOT_TOKEN")
     telegram_allowed_users: str = Field(default="", alias="TELEGRAM_ALLOWED_USERS")
+    # Владелец включил в @BotFather: Bot Settings → Access → Restrict bot usage. Тогда
+    # чужих не пускает сам Telegram и TELEGRAM_ALLOWED_USERS можно не заполнять.
+    # Проверить, что ограничение действительно включено, бот не может.
+    telegram_botfather_access: bool = Field(default=False, alias="TELEGRAM_BOTFATHER_ACCESS")
     # Свой сервер Bot API (telegram-bot-api) вместо api.telegram.org: снимает лимиты
     # на файлы (20 МБ скачать / 50 МБ отправить → 2000 МБ). Например http://localhost:8081
     telegram_api_url: str | None = Field(default=None, alias="TELEGRAM_API_URL")
