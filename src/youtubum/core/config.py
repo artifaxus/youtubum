@@ -43,6 +43,23 @@ class Settings(BaseSettings):
     # User-Agent для запросов к стокам (Wikimedia просит указывать контакт)
     http_user_agent: str | None = Field(default=None, alias="YOUTUBUM_HTTP_USER_AGENT")
 
+    # auto-montage: формат ролика, паузы, качество, громкость музыки
+    montage_width: int = Field(default=1920, alias="YOUTUBUM_MONTAGE_WIDTH")
+    montage_height: int = Field(default=1080, alias="YOUTUBUM_MONTAGE_HEIGHT")
+    montage_fps: int = Field(default=30, alias="YOUTUBUM_MONTAGE_FPS")
+    # пауза между главами и «хвост» после озвучки, секунды
+    montage_chapter_pause: float = Field(default=0.8, alias="YOUTUBUM_MONTAGE_CHAPTER_PAUSE")
+    montage_tail: float = Field(default=2.0, alias="YOUTUBUM_MONTAGE_TAIL")
+    # качество H.264: меньше crf — лучше и тяжелее; preset — скорость кодирования
+    montage_crf: int = Field(default=20, alias="YOUTUBUM_MONTAGE_CRF")
+    montage_preset: str = Field(default="veryfast", alias="YOUTUBUM_MONTAGE_PRESET")
+    # медленный наезд на картинки: на сколько они увеличиваются за кадр (0 — без движения)
+    montage_ken_burns: float = Field(default=0.08, alias="YOUTUBUM_MONTAGE_KEN_BURNS")
+    # громкость фоновой музыки относительно озвучки, дБ
+    montage_music_db: float = Field(default=-15.0, alias="YOUTUBUM_MONTAGE_MUSIC_DB")
+    # сколько кадров рендерить параллельно
+    montage_jobs: int = Field(default=2, alias="YOUTUBUM_MONTAGE_JOBS")
+
     anthropic_api_key: SecretStr | None = Field(default=None, alias="ANTHROPIC_API_KEY")
     gemini_api_key: SecretStr | None = Field(default=None, alias="GEMINI_API_KEY")
     pexels_api_key: SecretStr | None = Field(default=None, alias="PEXELS_API_KEY")
