@@ -47,9 +47,19 @@ def _voice_skip(project_root: Path):
     return check
 
 
+def _script_skip(project_root: Path):
+    def check() -> str | None:
+        p = VideoProject.load(project_root)
+        if p.stage(Stage.SCRIPT).status == "done" and p.manifest.chapters:
+            return "сценарий уже готов"
+        return None
+
+    return check
+
+
 def build_steps(action: str, project_root: Path) -> list[Step]:
     root = str(project_root)
-    script = Step("Сценарий", ["script", "all", root])
+    script = Step("Сценарий", ["script", "all", root], when=_script_skip(project_root))
     voice = Step("Озвучка", ["voice", "generate", root], when=_voice_skip(project_root))
     media = Step("Кадры", ["media", "all", root])
     montage = Step("Монтаж", ["montage", "render", root])
@@ -68,7 +78,9 @@ def build_steps(action: str, project_root: Path) -> list[Step]:
 
 def missing_requirements(action: str, settings: Settings, project: VideoProject) -> list[str]:
     """Чего не хватает для действия: ключи в .env и FFmpeg. Пусто — можно запускать."""
-    needs_claude = action in ("script", "media", "all")
+    script_ready = project.stage(Stage.SCRIPT).status == "done" and bool(project.manifest.chapters)
+    # раскадровку делает Claude, поэтому ключ нужен и при готовом сценарии
+    needs_claude = action in ("media", "all") or (action == "script" and not script_ready)
     needs_tts = action in ("voice", "all") and not project.manifest.voiceover_file
     needs_ffmpeg = action in ("montage", "export", "all")
     missing = []
@@ -119,7 +131,10 @@ def project_card(project: VideoProject) -> str:
         lines.append(f"Тема: {m.topic}")
     plan = m.plan_prompt_id or "не выбран"
     length = f", {m.target_minutes} мин" if m.target_minutes else ""
-    lines.append(f"Промпт плана: {plan}{length}")
+    if m.notes.get("script_source") == "imported":
+        lines.append("Сценарий: загружен готовым")
+    else:
+        lines.append(f"Промпт плана: {plan}{length}")
     lines.append(f"Папка: {m.id}")
     lines.append("")
     for stage, name in STAGE_NAMES.items():

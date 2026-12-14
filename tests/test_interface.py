@@ -294,3 +294,23 @@ def test_missing_requirements(setup, tmp_path, monkeypatch):
     assert missing_requirements("script", keys, project) == []
     monkeypatch.setattr("shutil.which", lambda name: None)
     assert any("FFmpeg" in m for m in missing_requirements("montage", keys, project))
+
+
+def test_parse_scene_ref():
+    from youtubum.interface.bot import parse_scene_ref
+
+    assert parse_scene_ref("3.7") == (3, 7)
+    assert parse_scene_ref("сцена 12 4") == (12, 4)
+    assert parse_scene_ref("3") is None
+    assert parse_scene_ref(None) is None
+    assert parse_scene_ref("0.1") is None
+
+
+def test_script_step_skipped_when_ready(scripted):
+    step = build_steps("all", scripted.root)[0]
+    assert step.when() == "сценарий уже готов"
+    s = Settings(YOUTUBUM_HOME=str(scripted.root), ANTHROPIC_API_KEY=None, GEMINI_API_KEY="g")
+    from youtubum.interface.pipeline import missing_requirements
+
+    assert missing_requirements("script", s, scripted) == []
+    assert missing_requirements("media", s, scripted)

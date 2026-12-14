@@ -14,7 +14,7 @@ import typer
 from youtubum.auto_montage.cli import app as montage_app
 from youtubum.core.config import get_settings
 from youtubum.core.importers import read_prompt_file
-from youtubum.core.project import ProjectError, VideoProject
+from youtubum.core.project import ProjectError, VideoProject, mark_user_topic
 from youtubum.core.prompts import (
     MAX_CHAPTER_PROMPTS,
     MAX_PLAN_PROMPTS,
@@ -73,9 +73,25 @@ def project_new(
                 target_minutes=plan.target_minutes,
             )
         project = VideoProject.create(settings.projects_dir, title, topic, **fields)
+        mark_user_topic(project)
     except (PromptError, ProjectError) as exc:
         _fail(exc)
     typer.echo(project.root)
+
+
+@project_app.command("topic")
+def project_topic(
+    path: Annotated[str, typer.Argument(help="Папка видео или её имя")],
+    topic: Annotated[str, typer.Argument(help="Тема ролика (по ней пишется план)")],
+) -> None:
+    """Задать тему вручную — вместо анализа ниш."""
+    try:
+        project = VideoProject.open(path, get_settings().projects_dir)
+        project.manifest.topic = topic.strip()
+        mark_user_topic(project)
+    except ProjectError as exc:
+        _fail(exc)
+    typer.echo(f"Тема: {project.manifest.topic}")
 
 
 @project_app.command("list")
