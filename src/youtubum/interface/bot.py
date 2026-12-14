@@ -52,6 +52,17 @@ from youtubum.media_picker.picker import (
     set_local_file,
 )
 from youtubum.media_picker.scenes import load_storyboard
+from youtubum.niche_analyzer.analyzer import (
+    NicheError,
+    NicheReport,
+    apply_topic,
+    candidate_details,
+    list_reports,
+    load_report,
+    report_key,
+    report_summary,
+)
+from youtubum.niche_analyzer.youtube import YouTubeError
 from youtubum.script_generator.importer import (
     SCRIPT_EXTENSIONS,
     has_script,
@@ -101,6 +112,7 @@ MIME_EXT = {
 HELP = """YouTubum — делаю ролики по шагам.
 
 Начать:
+/niche Ниша — подобрать тему по данным YouTube, например /niche космос
 /new Название ролика — новый ролик (спрошу промпт плана)
 /projects — выбрать ролик из готовых
 /project — карточка текущего ролика и кнопки этапов
@@ -127,6 +139,7 @@ HELP = """YouTubum — делаю ролики по шагам.
 /id — ваш Telegram id"""
 
 COMMANDS = [
+    BotCommand("niche", "Подобрать тему (анализ ниш)"),
     BotCommand("new", "Новый ролик"),
     BotCommand("projects", "Выбрать ролик"),
     BotCommand("project", "Текущий ролик и этапы"),
@@ -174,6 +187,7 @@ class YouTubumBot:
         self._status_msgs: dict[int, Message] = {}
         self._status_text: dict[int, str] = {}
         self._ticker: asyncio.Task[None] | None = None
+        self._niche_busy: set[int] = set()
         self.app = self._build_app()
 
     # --- сборка приложения -------------------------------------------------------
@@ -215,6 +229,7 @@ class YouTubumBot:
             "paste": self.cmd_paste,
             "done": self.cmd_done,
             "scenes": self.cmd_scenes,
+            "niche": self.cmd_niche,
         }
         for name, handler in commands.items():
             app.add_handler(CommandHandler(name, handler))
@@ -350,6 +365,7 @@ class YouTubumBot:
         await update.effective_message.reply_text(f"Ваш Telegram id: {update.effective_user.id}")
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        context.user_data.pop("niche_pick", None)
         title = " ".join(context.args or []).strip()
         if not title:
             context.user_data["await"] = "new_title"
@@ -378,6 +394,7 @@ class YouTubumBot:
         self, message: Message, context: ContextTypes.DEFAULT_TYPE, user_id: int, plan_id: str
     ) -> None:
         title = context.user_data.pop("new_title", None)
+        niche_pick = context.user_data.pop("niche_pick", None)
         if not title:
             await message.edit_text("Название потерялось — начните заново: /new Название")
             return
@@ -399,7 +416,8 @@ class YouTubumBot:
                     target_minutes=plan.target_minutes,
                 )
             project = VideoProject.create(s.projects_dir, title, **fields)
-            mark_user_topic(project)
+            if not self._apply_niche_pick(project, niche_pick):
+                mark_user_topic(project)
         except (PromptError, ProjectError, OSError) as exc:
             await message.edit_text(f"Не получилось создать ролик: {exc}")
             return
@@ -662,9 +680,14 @@ class YouTubumBot:
             await q.answer()
             if rest == "-":
                 context.user_data.pop("new_title", None)
+                context.user_data.pop("niche_pick", None)
                 await msg.edit_text("Отменено.")
             else:
                 await self._create_project(msg, context, user_id, rest)
+            return
+
+        if kind in ("nt", "nn", "ns", "nx"):
+            await self._on_niche_button(q, context, kind, rest)
             return
 
         if kind == "stop":
@@ -734,6 +757,9 @@ class YouTubumBot:
             return
         if waiting == "topic":
             await self._set_topic(update, text)
+            return
+        if waiting == "niche":
+            await self._run_niche(update.effective_message, update.effective_user.id, text)
             return
         await update.effective_message.reply_text(
             "Не понял. Новый ролик: /new Название. Все команды: /help"
@@ -878,6 +904,135 @@ class YouTubumBot:
         if project.manifest.plan_file and not imported:
             note = "\nПлан уже написан по старой теме — он не меняется сам."
         await update.effective_message.reply_text(f"Тема: «{project.manifest.topic}».{note}")
+
+    # --- анализ ниш ----------------------------------------------------------------
+
+    async def cmd_niche(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        niche = " ".join(context.args or []).strip()
+        if niche:
+            await self._run_niche(update.effective_message, update.effective_user.id, niche)
+            return
+        context.user_data["await"] = "niche"
+        await update.effective_message.reply_text(
+            "В какой нише искать темы? Напишите одним сообщением, например: "
+            "«космос», «история России», «загадки природы»."
+        )
+
+    async def _run_niche(self, message: Message, user_id: int, niche: str) -> None:
+        from youtubum.niche_analyzer.cli import run_find
+
+        if not self.settings.youtube_api_key:
+            await message.reply_text(
+                "Для анализа ниш нужен YOUTUBE_API_KEY в .env (ключ YouTube Data API v3 из "
+                "Google Cloud Console). После правки .env перезапустите бота.\n"
+                "Тему можно задать и вручную: /new Название или /topic."
+            )
+            return
+        if user_id in self._niche_busy:
+            await message.reply_text("Уже ищу темы — дождитесь результата.")
+            return
+        self._niche_busy.add(user_id)
+        status = await message.reply_text(
+            f"🔎 Ищу темы в нише «{niche}»: популярные ролики, идеи Claude, "
+            "проверка каждой темы на YouTube. Обычно 1–2 минуты."
+        )
+        last: list[str] = []
+        loop = asyncio.get_running_loop()
+
+        def progress(text: str) -> None:
+            loop.call_soon_threadsafe(last.append, text)
+
+        task = asyncio.create_task(asyncio.to_thread(run_find, self.settings, niche,
+                                                     progress=progress))  # fmt: skip
+        shown = ""
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=PROGRESS_EVERY)
+                if last and last[-1] != shown and not task.done():
+                    shown = last[-1]
+                    with contextlib.suppress(TelegramError):
+                        await status.edit_text(f"🔎 Ниша «{niche}»\n{shown}")
+            report = task.result()
+        except (NicheError, YouTubeError, OSError) as exc:
+            with contextlib.suppress(TelegramError):
+                await status.edit_text(f"Не получилось подобрать темы: {exc}")
+            return
+        finally:
+            self._niche_busy.discard(user_id)
+        await status.edit_text(
+            _cut(report_summary(report) + "\n\nНажмите тему — покажу подробности."),
+            reply_markup=niche_keyboard(report),
+        )
+
+    def _report_by_key(self, key: str) -> NicheReport | None:
+        for path in list_reports(self.settings.home):
+            if report_key(path.stem) == key:
+                with contextlib.suppress(NicheError):
+                    return load_report(str(path), self.settings.home)
+        return None
+
+    def _apply_niche_pick(self, project: VideoProject, pick: dict | None) -> bool:
+        """Тема нового ролика пришла из анализа ниш: отметить это в project.json."""
+        if not pick:
+            return False
+        try:
+            report = load_report(pick["report"], self.settings.home)
+            apply_topic(project, report, int(pick["n"]))
+        except (NicheError, KeyError, ValueError):
+            return False
+        return True
+
+    async def _on_niche_button(self, q, context, kind: str, rest: str) -> None:
+        msg = q.message
+        user_id = q.from_user.id
+        if kind == "nx":
+            await q.answer()
+            with contextlib.suppress(BadRequest):
+                await msg.edit_reply_markup(None)
+            return
+        key, _, num = rest.partition(":")
+        report = self._report_by_key(key)
+        if report is None or not num.isdigit() or not 1 <= int(num) <= len(report.candidates):
+            await q.answer("Отчёт не найден — запустите /niche заново", show_alert=True)
+            return
+        n = int(num)
+        cand = report.get(n)
+        await q.answer()
+
+        if kind == "nt":
+            current = self._current(user_id)
+            rows = [[InlineKeyboardButton("🆕 Новый ролик с этой темой",
+                                          callback_data=f"nn:{key}:{n}")]]  # fmt: skip
+            if current and not current.manifest.plan_file:
+                label = _cut(f"📌 Тема для «{current.manifest.title}»", 60)
+                rows.append([InlineKeyboardButton(label, callback_data=f"ns:{key}:{n}")])
+            rows.append([InlineKeyboardButton("Скрыть кнопки", callback_data="nx:")])
+            await msg.reply_text(
+                _cut(candidate_details(cand, n)),
+                reply_markup=InlineKeyboardMarkup(rows),
+                disable_web_page_preview=True,
+            )
+            return
+
+        if kind == "nn":
+            context.user_data["niche_pick"] = {"report": report.id, "n": n}
+            await self._ask_plan(msg, context, cand.topic)
+            return
+
+        # ns: тема для текущего ролика
+        project = self._current(user_id)
+        if project is None:
+            await msg.reply_text("Ролик не выбран: /projects — или «Новый ролик с этой темой».")
+            return
+        if self.jobs.for_project(project.manifest.id):
+            await msg.reply_text("Дождитесь окончания задачи этого ролика.")
+            return
+        apply_topic(project, report, n)
+        note = ""
+        if project.manifest.plan_file and project.manifest.notes.get("script_source") != "imported":
+            note = "\nПлан уже написан по старой теме — он не меняется сам."
+        await msg.reply_text(f"Тема «{project.manifest.title}»: {cand.topic}.{note}")
+        await self._send_card(msg, project)
 
     # --- свой сценарий -----------------------------------------------------------
 
@@ -1063,6 +1218,17 @@ class YouTubumBot:
             f"🎞 Сцена {chapter}.{scene}: теперь своя {kind}. Пересоберите ролик: /montage "
             "(перерендерится только эта сцена)."
         )
+
+
+def niche_keyboard(report: NicheReport) -> InlineKeyboardMarkup:
+    """Кнопки с темами отчёта, лучшие сверху: «2 · 78 · Тема»."""
+    key = report_key(report.id)
+    rows = []
+    for n, c in report.ranked():
+        score = str(c.metrics.score) if c.metrics else "—"
+        label = _cut(f"{n} · {score} · {c.topic}", 60)
+        rows.append([InlineKeyboardButton(label, callback_data=f"nt:{key}:{n}")])
+    return InlineKeyboardMarkup(rows)
 
 
 def parse_scene_ref(caption: str | None) -> tuple[int, int] | None:

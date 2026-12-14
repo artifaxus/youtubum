@@ -13,6 +13,8 @@ dependencies = [
     "google-genai>=3.9",
     "httpx2>=2.18",
     "python-telegram-bot>=22.5",
+    # часовой пояс квоты YouTube (America/Los_Angeles): в Windows нет системной базы зон
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
