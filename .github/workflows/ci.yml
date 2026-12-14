@@ -15,3 +15,30 @@ jobs:
       - run: pip install -e '.[dev]'
       - run: ruff check . && ruff format --check .
       - run: pytest -q
+
+  # Все тесты, включая сквозной прогон до final.mp4 (tests/test_e2e.py),
+  # на Windows и macOS — у пользователей бывают обе системы.
+  other-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFmpeg
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            choco install ffmpeg -y --no-progress
+          else
+            brew install ffmpeg
+          fi
+      - run: pip install -e '.[dev]'
+      - run: ffmpeg -version | head -1
+      - run: pytest -q

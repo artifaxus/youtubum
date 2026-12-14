@@ -11,6 +11,8 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from youtubum.core.api_errors import claude_errors
+
 Weight = Literal["core", "important", "service"]
 
 
@@ -97,6 +99,10 @@ class ClaudeWriter:
         self._client = anthropic.Anthropic(api_key=self.api_key, max_retries=4)
 
     def write(self, prompt: str) -> str:
+        with claude_errors(LLMError, self.model):
+            return self._write(prompt)
+
+    def _write(self, prompt: str) -> str:
         with self._client.beta.messages.stream(
             model=self.model,
             max_tokens=self.max_tokens,
@@ -118,6 +124,10 @@ class ClaudeWriter:
         return text
 
     def extract_plan(self, plan_text: str) -> PlanStructure:
+        with claude_errors(LLMError, self.model):
+            return self._extract_plan(plan_text)
+
+    def _extract_plan(self, plan_text: str) -> PlanStructure:
         response = self._client.messages.parse(
             model=self.model,
             max_tokens=16000,

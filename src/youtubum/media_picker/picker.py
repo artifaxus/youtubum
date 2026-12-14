@@ -328,6 +328,9 @@ def _probe(path: Path) -> tuple[float | None, int | None, int | None]:
         ],
         capture_output=True,
         text=True,
+        # ffmpeg пишет UTF-8; без этого Windows читает вывод в cp1251/cp1252 и падает
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )  # fmt: skip
     try:

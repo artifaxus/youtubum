@@ -98,8 +98,8 @@ def test_bundle_empty_and_results(setup):
     assert script_bundle(project) is None
     assert result_files(project, "all") == []
     (project.root / "render" / "final.mp4").write_bytes(b"x")
-    (project.root / "render" / "youtube-chapters.txt").write_text("0:00 Начало\n")
-    (project.root / "media" / "credits.md").write_text("авторы\n")
+    (project.root / "render" / "youtube-chapters.txt").write_text("0:00 Начало\n", encoding="utf-8")
+    (project.root / "media" / "credits.md").write_text("авторы\n", encoding="utf-8")
     names = [f.path.name for f in result_files(project, "montage")]
     assert names == ["final.mp4", "youtube-chapters.txt", "credits.md"]
     assert [f.path.name for f in result_files(project, "export")] == ["youtube-chapters.txt"]
