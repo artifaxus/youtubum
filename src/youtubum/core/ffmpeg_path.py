@@ -16,6 +16,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 TOOLS = ("ffmpeg", "ffprobe")
+# Обычные места в macOS и Linux, которых может не быть в PATH окна (Homebrew, ~/.local/bin)
+UNIX_DIRS = [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path.home() / ".local" / "bin"]
 
 
 def tools_home(env: Mapping[str, str] | None = None, windows: bool | None = None) -> Path:
@@ -61,7 +63,7 @@ def candidate_dirs(
         if profile := env.get("USERPROFILE"):
             dirs.append(Path(profile) / "scoop" / "apps" / "ffmpeg" / "current" / "bin")
     else:
-        dirs += [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path.home() / ".local" / "bin"]
+        dirs += UNIX_DIRS
     return dirs
 
 

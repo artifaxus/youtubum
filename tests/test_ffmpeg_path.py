@@ -5,7 +5,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
+from youtubum.core import ffmpeg_path
 from youtubum.core.ffmpeg_path import candidate_dirs, ensure_ffmpeg_on_path, tools_home
+
+
+@pytest.fixture(autouse=True)
+def _no_system_dirs(monkeypatch):
+    """Не смотреть в настоящие /opt/homebrew/bin и т. п.: на раннере там бывает FFmpeg."""
+    monkeypatch.setattr(ffmpeg_path, "UNIX_DIRS", [])
 
 
 def _make_tools(directory: Path, suffix: str = "") -> Path:
