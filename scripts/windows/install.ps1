@@ -37,6 +37,15 @@ function Install-WithWinget([string]$Id, [string]$Name, [string[]]$Extra = @()) 
     Update-SessionPath
 }
 
+# WScript.Shell сохраняет ярлык только под именем в кодировке ANSI («бот» → «???»),
+# поэтому сохраняем под латинским именем и переименовываем средствами PowerShell
+function Save-Shortcut($Shortcut, [string]$Path) {
+    $Shortcut.Save()
+    $target = $Path
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+    Move-Item -LiteralPath $Shortcut.FullName -Destination $target
+}
+
 # Проверить кандидата: Python 3.12+ с venv → полный путь к python.exe
 function Test-Python([string]$Exe, [string[]]$PyArgs = @()) {
     if (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) { return $null }
@@ -147,21 +156,21 @@ if (-not $NoShortcuts) {
         $places = @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs"))
         foreach ($dir in $places) {
             if (-not $dir -or -not (Test-Path $dir)) { continue }
-            $lnk = $shell.CreateShortcut((Join-Path $dir "YouTubum — бот.lnk"))
+            $lnk = $shell.CreateShortcut((Join-Path $dir "youtubum-bot.tmp.lnk"))
             $lnk.TargetPath = $ps
             $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$startBot`""
             $lnk.WorkingDirectory = $Root
             $lnk.Description = "Запустить Telegram-бота YouTubum"
             $lnk.IconLocation = "$env:SystemRoot\System32\imageres.dll,18"
-            $lnk.Save()
+            Save-Shortcut $lnk (Join-Path $dir "YouTubum — бот.lnk")
         }
         Ok "«YouTubum — бот» на рабочем столе и в меню Пуск"
         $desktop = [Environment]::GetFolderPath("Desktop")
         if ($home_ -and (Test-Path $home_) -and $desktop) {
-            $lnk = $shell.CreateShortcut((Join-Path $desktop "YouTubum — папка.lnk"))
+            $lnk = $shell.CreateShortcut((Join-Path $desktop "youtubum-folder.tmp.lnk"))
             $lnk.TargetPath = $home_
             $lnk.Description = "Ролики, музыка и промпты YouTubum"
-            $lnk.Save()
+            Save-Shortcut $lnk (Join-Path $desktop "YouTubum — папка.lnk")
             Ok "«YouTubum — папка» на рабочем столе (ролики, музыка, промпты): $home_"
         }
     } catch {
