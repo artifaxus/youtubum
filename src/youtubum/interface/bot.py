@@ -18,6 +18,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -42,8 +43,22 @@ from telegram.ext import (
 )
 
 from youtubum.core.config import Settings
-from youtubum.core.project import ProjectError, VideoProject
+from youtubum.core.project import ProjectError, VideoProject, mark_user_topic
 from youtubum.core.prompts import PromptError, PromptRegistry
+from youtubum.media_picker.picker import (
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    MediaError,
+    set_local_file,
+)
+from youtubum.media_picker.scenes import load_storyboard
+from youtubum.script_generator.importer import (
+    SCRIPT_EXTENSIONS,
+    has_script,
+    import_script,
+    read_script_file,
+)
+from youtubum.script_generator.script import ScriptError
 from youtubum.voiceover.importer import AUDIO_EXTENSIONS, import_voiceover
 from youtubum.voiceover.tts import VoiceError
 
@@ -98,8 +113,13 @@ HELP = """YouTubum — делаю ролики по шагам.
 /montage — собрать MP4 и файлы для ручного монтажа
 /export — только файлы для ручного монтажа
 
-Своя озвучка: пришлите аудиофайл (mp3, wav, m4a, ogg, opus, flac). В подписи
-можно указать номер части, например «3», или «весь» — для озвучки всего ролика.
+Готовое вместо генерации:
+• тема — /topic Новая тема (вместо анализа ниш)
+• сценарий — пришлите файл .md, .txt, .docx или /paste, текст, /done.
+  Части — по строкам «Часть 1», «Глава 2» или # в Markdown
+• озвучка — аудиофайл (mp3, wav, m4a, ogg, opus, flac); в подписи номер части,
+  например «3», или «весь» — для всего ролика
+• кадр одной сцены — фото или видео с подписью «3.7» (часть.сцена); номера: /scenes
 
 /text — прислать сценарий одним файлом
 /jobs — что сейчас выполняется
@@ -117,6 +137,9 @@ COMMANDS = [
     BotCommand("montage", "Монтаж"),
     BotCommand("export", "Файлы для ручного монтажа"),
     BotCommand("text", "Сценарий одним файлом"),
+    BotCommand("topic", "Задать тему вручную"),
+    BotCommand("paste", "Вставить свой сценарий текстом"),
+    BotCommand("scenes", "Сцены и их номера"),
     BotCommand("jobs", "Что выполняется"),
     BotCommand("cancel", "Остановить задачу"),
     BotCommand("help", "Помощь"),
@@ -188,14 +211,19 @@ class YouTubumBot:
             "text": self.cmd_text,
             "jobs": self.cmd_jobs,
             "cancel": self.cmd_cancel,
+            "topic": self.cmd_topic,
+            "paste": self.cmd_paste,
+            "done": self.cmd_done,
+            "scenes": self.cmd_scenes,
         }
         for name, handler in commands.items():
             app.add_handler(CommandHandler(name, handler))
         for action in ACTIONS:
             app.add_handler(CommandHandler(action, self._action_command(action)))
         app.add_handler(CallbackQueryHandler(self.on_button))
-        audio = filters.AUDIO | filters.VOICE | filters.Document.ALL
-        app.add_handler(MessageHandler(audio, self.on_audio))
+        files = filters.AUDIO | filters.VOICE | filters.Document.ALL
+        app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO, self.on_scene_media))
+        app.add_handler(MessageHandler(files, self.on_file))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text))
         app.add_error_handler(self._on_error)
         return app
@@ -332,22 +360,18 @@ class YouTubumBot:
     async def _ask_plan(
         self, message: Message, context: ContextTypes.DEFAULT_TYPE, title: str
     ) -> None:
-        reg = PromptRegistry(self.settings.prompts_dir)
-        plans = reg.plans
-        if not plans:
-            await message.reply_text(
-                "Нет ни одного промпта плана. Добавьте их на компьютере:\n"
-                "youtubum prompts add-chapter …\nyoutubum prompts add-plan …"
-            )
-            return
+        plans = PromptRegistry(self.settings.prompts_dir).plans
         context.user_data["new_title"] = title
         rows = []
         for p in plans:
             label = f"{p.title} ({p.target_minutes} мин)" if p.target_minutes else p.title
             rows.append([InlineKeyboardButton(label, callback_data=f"new:{p.id}")])
+        rows.append([InlineKeyboardButton("📄 Свой готовый сценарий", callback_data="new:+")])
         rows.append([InlineKeyboardButton("Отмена", callback_data="new:-")])
+        question = "по какому промпту плана писать сценарий?" if plans else "промптов плана нет."
         await message.reply_text(
-            f"«{title}»: по какому промпту плана писать?", reply_markup=InlineKeyboardMarkup(rows)
+            f"«{title}»: {question}\nИли загрузите свой готовый сценарий.",
+            reply_markup=InlineKeyboardMarkup(rows),
         )
 
     async def _create_project(
@@ -358,25 +382,39 @@ class YouTubumBot:
             await message.edit_text("Название потерялось — начните заново: /new Название")
             return
         s = self.settings
+        fields: dict[str, object] = {
+            "llm_model": s.llm_model,
+            "tts_model": s.tts_model,
+            "tts_voice": s.tts_voice,
+        }
         try:
-            plan = PromptRegistry(s.prompts_dir).get_plan(plan_id)
-            project = VideoProject.create(
-                s.projects_dir,
-                title,
-                llm_model=s.llm_model,
-                tts_model=s.tts_model,
-                tts_voice=s.tts_voice,
-                plan_prompt_id=plan.id,
-                chapter_prompt_id=plan.chapter_prompt,
-                target_minutes=plan.target_minutes,
-            )
+            if plan_id == "+":
+                how = "свой сценарий"
+            else:
+                plan = PromptRegistry(s.prompts_dir).get_plan(plan_id)
+                how = plan.title
+                fields.update(
+                    plan_prompt_id=plan.id,
+                    chapter_prompt_id=plan.chapter_prompt,
+                    target_minutes=plan.target_minutes,
+                )
+            project = VideoProject.create(s.projects_dir, title, **fields)
+            mark_user_topic(project)
         except (PromptError, ProjectError, OSError) as exc:
             await message.edit_text(f"Не получилось создать ролик: {exc}")
             return
         self.state.set_current(user_id, project.manifest.id)
-        await message.edit_text(f"Создан ролик «{title}» ({plan.title}).")
+        await message.edit_text(f"Создан ролик «{title}» ({how}).")
+        if plan_id == "+":
+            hint = (
+                "Пришлите сценарий файлом (.md, .txt, .docx) или текстом: /paste, "
+                "потом сообщения с текстом, потом /done. Части делятся по заголовкам "
+                "«Часть 1», «Глава 2» или # в Markdown."
+            )
+        else:
+            hint = "Дальше — «Всё сразу» или по одному этапу."
         await message.reply_text(
-            _cut(self._card_text(project) + "\n\nДальше — «Всё сразу» или по одному этапу."),
+            _cut(self._card_text(project) + "\n\n" + hint),
             reply_markup=self._card_keyboard(project),
         )
 
@@ -442,6 +480,10 @@ class YouTubumBot:
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.pop("await", None)
         context.user_data.pop("pending_audio", None)
+        context.user_data.pop("pending_script", None)
+        if context.user_data.pop("paste", None) is not None:
+            await update.effective_message.reply_text("Вставка сценария отменена.")
+            return
         project = self._current(update.effective_user.id)
         job = self.jobs.for_project(project.manifest.id) if project else None
         if job and self.jobs.cancel(job):
@@ -633,6 +675,11 @@ class YouTubumBot:
                 await q.answer("Задача уже завершена")
             return
 
+        if kind == "scr":
+            await q.answer()
+            await self._import_pending_script(msg, context, user_id, rest == "yes")
+            return
+
         if kind == "imp":
             await q.answer()
             await self._import_pending(msg, context, user_id, rest)
@@ -672,14 +719,40 @@ class YouTubumBot:
     # --- текст -----------------------------------------------------------------
 
     async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if context.user_data.pop("await", None) == "new_title":
-            await self._ask_plan(update.effective_message, context, update.effective_message.text)
+        text = update.effective_message.text
+        paste = context.user_data.get("paste")
+        if paste is not None:
+            paste.append(text)
+            words = sum(len(t.split()) for t in paste)
+            await update.effective_message.reply_text(
+                f"Принято {len(paste)} сообщ., {words} слов. Ещё текст — или /done."
+            )
+            return
+        waiting = context.user_data.pop("await", None)
+        if waiting == "new_title":
+            await self._ask_plan(update.effective_message, context, text)
+            return
+        if waiting == "topic":
+            await self._set_topic(update, text)
             return
         await update.effective_message.reply_text(
             "Не понял. Новый ролик: /new Название. Все команды: /help"
         )
 
     # --- своя озвучка -------------------------------------------------------------
+
+    async def on_file(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Документ: сценарий, кадр для сцены или аудио — по расширению."""
+        m = update.effective_message
+        if m.document and not (m.audio or m.voice):
+            ext = Path(m.document.file_name or "").suffix.lower()
+            if ext in SCRIPT_EXTENSIONS:
+                await self.on_script_file(update, context)
+                return
+            if ext in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS:
+                await self.on_scene_media(update, context)
+                return
+        await self.on_audio(update, context)
 
     async def on_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         m = update.effective_message
@@ -693,7 +766,10 @@ class YouTubumBot:
             name = f"audio-{m.message_id}{ext}"
         if ext not in AUDIO_EXTENSIONS:
             await m.reply_text(
-                "Это не похоже на аудио. Подходят: " + ", ".join(sorted(AUDIO_EXTENSIONS))
+                "Не знаю, что делать с этим файлом. Подходят:\n"
+                f"• сценарий: {', '.join(sorted(SCRIPT_EXTENSIONS))}\n"
+                f"• озвучка: {', '.join(sorted(AUDIO_EXTENSIONS))}\n"
+                "• кадр для сцены: фото или видео с подписью «часть.сцена», например 3.7"
             )
             return
         project = await self._need_project(update)
@@ -772,6 +848,232 @@ class YouTubumBot:
         project = VideoProject.load(project.root)
         await msg.edit_text(f"🎙 Загружена озвучка {what}: {minutes(duration)}.")
         await self._send_card(msg, project)
+
+    # --- своя тема ------------------------------------------------------------------
+
+    async def cmd_topic(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        project = await self._need_project(update)
+        if project is None:
+            return
+        topic = " ".join(context.args or []).strip()
+        if topic:
+            await self._set_topic(update, topic)
+            return
+        context.user_data["await"] = "topic"
+        await update.effective_message.reply_text(
+            f"Сейчас тема: «{project.manifest.topic}».\nНапишите новую тему одним сообщением."
+        )
+
+    async def _set_topic(self, update: Update, topic: str) -> None:
+        project = await self._need_project(update)
+        if project is None:
+            return
+        if self.jobs.for_project(project.manifest.id):
+            await update.effective_message.reply_text("Дождитесь окончания задачи этого ролика.")
+            return
+        project.manifest.topic = topic.strip()
+        mark_user_topic(project)
+        note = ""
+        imported = project.manifest.notes.get("script_source") == "imported"
+        if project.manifest.plan_file and not imported:
+            note = "\nПлан уже написан по старой теме — он не меняется сам."
+        await update.effective_message.reply_text(f"Тема: «{project.manifest.topic}».{note}")
+
+    # --- свой сценарий -----------------------------------------------------------
+
+    async def cmd_paste(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        project = await self._need_project(update)
+        if project is None:
+            return
+        context.user_data["paste"] = []
+        await update.effective_message.reply_text(
+            f"Вставьте сценарий для «{project.manifest.title}» — можно несколькими "
+            "сообщениями подряд. Части делятся по строкам «Часть 1», «Глава 2» или # в "
+            "Markdown, без них весь текст будет одной частью. В конце — /done, "
+            "передумали — /cancel."
+        )
+
+    async def cmd_done(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        paste = context.user_data.pop("paste", None)
+        if not paste:
+            await update.effective_message.reply_text("Нечего сохранять: начните с /paste.")
+            return
+        project = await self._need_project(update)
+        if project is None:
+            return
+        await self._offer_script(update.effective_message, context, project, "\n\n".join(paste))
+
+    async def on_script_file(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        m = update.effective_message
+        project = await self._need_project(update)
+        if project is None:
+            return
+        doc = m.document
+        if (doc.file_size or 0) > self.download_limit:
+            await m.reply_text(f"Файл больше {human_size(self.download_limit)}.")
+            return
+        tmp = project.root / "script" / ".incoming"
+        tmp.mkdir(parents=True, exist_ok=True)
+        dest = tmp / (Path(doc.file_name).name or "script.txt")
+        try:
+            tg_file = await self.app.bot.get_file(doc.file_id)
+            await tg_file.download_to_drive(dest)
+            text = await asyncio.to_thread(read_script_file, dest)
+        except (TelegramError, ScriptError, OSError) as exc:
+            await m.reply_text(f"Не получилось прочитать сценарий: {exc}")
+            return
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        await self._offer_script(m, context, project, text)
+
+    async def _offer_script(
+        self, message: Message, context: ContextTypes.DEFAULT_TYPE, project, text: str
+    ) -> None:
+        context.user_data["pending_script"] = {"project": project.manifest.id, "text": text}
+        if has_script(project):
+            await message.reply_text(
+                f"У «{project.manifest.title}» уже есть сценарий. Заменить его? Озвучка по "
+                "частям и раскадровка старого текста будут сброшены.",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("Заменить", callback_data="scr:yes"),
+                            InlineKeyboardButton("Отмена", callback_data="scr:no"),
+                        ]
+                    ]
+                ),  # fmt: skip
+            )
+            return
+        note = await message.reply_text("Сохраняю сценарий…")
+        await self._import_pending_script(note, context, message.from_user.id, True)
+
+    async def _import_pending_script(
+        self, msg: Message, context: ContextTypes.DEFAULT_TYPE, user_id: int, ok: bool
+    ) -> None:
+        pending = context.user_data.pop("pending_script", None)
+        if not ok or not pending:
+            await msg.edit_text("Отменено." if not ok else "Текст потерялся — пришлите снова.")
+            return
+        try:
+            project = VideoProject.load(self.settings.projects_dir / pending["project"])
+        except (ProjectError, ValueError) as exc:
+            await msg.edit_text(f"Ролик не найден: {exc}")
+            return
+        busy = self.jobs.for_project(project.manifest.id)
+        if busy:
+            await msg.edit_text(f"Сейчас идёт «{busy.title}» — пришлите сценарий позже.")
+            return
+        try:
+            chapters = await asyncio.to_thread(
+                import_script,
+                project,
+                pending["text"],
+                words_per_minute=self.settings.words_per_minute,
+                force=True,
+            )
+        except (ScriptError, ProjectError, OSError) as exc:
+            await msg.edit_text(f"Не получилось сохранить сценарий: {exc}")
+            return
+        total = sum(c.target_words or 0 for c in chapters)
+        listing = "\n".join(f"{c.index}. {c.title} — {c.target_words} слов" for c in chapters)
+        await msg.edit_text(
+            _cut(f"📄 Сценарий сохранён — частей: {len(chapters)}, слов: {total}.\n\n{listing}")
+        )
+        project = VideoProject.load(project.root)
+        await self._send_card(msg, project)
+
+    # --- свой кадр для сцены -------------------------------------------------------
+
+    async def cmd_scenes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        project = await self._need_project(update)
+        if project is None:
+            return
+        board = load_storyboard(project)
+        if board is None:
+            await update.effective_message.reply_text("Раскадровки ещё нет: /media")
+            return
+        args = context.args or []
+        if not args or not args[0].isdigit():
+            parts = "\n".join(
+                f"{c.index}. {c.title} — сцен: {len(c.scenes)}" for c in board.chapters
+            )
+            await update.effective_message.reply_text(
+                f"{parts}\n\nСцены части: /scenes 3. Свой кадр — фото или видео с "
+                "подписью «часть.сцена», например 3.7"
+            )
+            return
+        index = int(args[0])
+        cs = board.chapter(index)
+        ch = next((c for c in project.manifest.chapters if c.index == index), None)
+        if cs is None or ch is None:
+            await update.effective_message.reply_text(f"Нет части {index} в раскадровке.")
+            return
+        media = {i.scene: i for i in ch.media}
+        lines = [f"Часть {index}. {cs.title}"]
+        for sc in cs.scenes:
+            item = media.get(sc.n)
+            got = ("свой" if item.source == "local" else item.source) if item else "нет кадра"
+            lines.append(f"{index}.{sc.n} [{got}] {_cut(sc.text.strip(), 90)}")
+        await update.effective_message.reply_text(_cut("\n".join(lines)))
+
+    async def on_scene_media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        m = update.effective_message
+        target = parse_scene_ref(m.caption)
+        if target is None:
+            await m.reply_text(
+                "Чтобы поставить свой кадр, пришлите фото или видео с подписью "
+                "«часть.сцена», например 3.7. Номера сцен: /scenes"
+            )
+            return
+        project = await self._need_project(update)
+        if project is None:
+            return
+        if self.jobs.for_project(project.manifest.id):
+            await m.reply_text("Дождитесь окончания задачи этого ролика.")
+            return
+        if m.photo:
+            media, ext = m.photo[-1], ".jpg"
+        elif m.video:
+            media = m.video
+            ext = Path(m.video.file_name or "").suffix.lower() or ".mp4"
+        else:
+            media = m.document
+            ext = Path(m.document.file_name or "").suffix.lower()
+        if (media.file_size or 0) > self.download_limit:
+            await m.reply_text(
+                f"Файл больше {human_size(self.download_limit)} — так бот не скачает. "
+                "Поставьте его на компьютере: youtubum media scene … --file"
+            )
+            return
+        chapter, scene = target
+        tmp = project.root / "media" / ".incoming"
+        tmp.mkdir(parents=True, exist_ok=True)
+        dest = tmp / f"scene{ext}"
+        try:
+            tg_file = await self.app.bot.get_file(media.file_id)
+            await tg_file.download_to_drive(dest)
+            item = await asyncio.to_thread(set_local_file, project, chapter, scene, dest)
+        except (TelegramError, MediaError, ProjectError, OSError) as exc:
+            await m.reply_text(f"Не получилось поставить кадр: {exc}")
+            return
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        kind = "видео" if item.kind == "video" else "картинка"
+        await m.reply_text(
+            f"🎞 Сцена {chapter}.{scene}: теперь своя {kind}. Пересоберите ролик: /montage "
+            "(перерендерится только эта сцена)."
+        )
+
+
+def parse_scene_ref(caption: str | None) -> tuple[int, int] | None:
+    """Подпись «3.7», «3 7», «сцена 3.7» → (3, 7)."""
+    if not caption:
+        return None
+    nums = re.findall(r"\d+", caption)
+    if len(nums) != 2:
+        return None
+    chapter, scene = int(nums[0]), int(nums[1])
+    return (chapter, scene) if chapter > 0 and scene > 0 else None
 
 
 def run_bot(settings: Settings) -> None:

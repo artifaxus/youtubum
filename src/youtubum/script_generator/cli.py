@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -10,6 +12,7 @@ from youtubum.core.config import Settings, get_settings
 from youtubum.core.project import ProjectError, Stage, VideoProject
 from youtubum.core.prompts import PromptError, PromptRegistry
 
+from .importer import SCRIPT_EXTENSIONS, import_script, read_script_file
 from .llm import ClaudeWriter, LLMError, Usage
 from .script import ScriptError, generate_plan, write_chapters
 
@@ -129,3 +132,36 @@ def cmd_all(
         _fail(exc)
     _usage(writer.usage)
     typer.echo(f"Сценарий готов: {p.root / 'script'}")
+
+
+@app.command("import")
+def cmd_import(
+    project: ProjectArg,
+    file: Annotated[
+        str,
+        typer.Argument(
+            help=f"Готовый сценарий: {', '.join(sorted(SCRIPT_EXTENSIONS))}; «-» — со stdin"
+        ),
+    ],
+    force: Annotated[
+        bool, typer.Option("--force", help="Заменить уже существующий сценарий")
+    ] = False,
+) -> None:
+    """Загрузить готовый сценарий вместо генерации; части — по заголовкам «Часть N» или #."""
+    settings = get_settings()
+    try:
+        p = open_project(project, settings)
+        if file == "-":
+            text = sys.stdin.read()
+        else:
+            path = Path(file).expanduser()
+            if not path.is_file():
+                raise ScriptError(f"Нет файла {path}")
+            text = read_script_file(path)
+        chapters = import_script(p, text, words_per_minute=settings.words_per_minute, force=force)
+    except ERRORS as exc:
+        _fail(exc)
+    for c in chapters:
+        typer.echo(f"  {c.index:>2}. {c.title} — {c.target_words} слов")
+    total = sum(c.target_words or 0 for c in chapters)
+    typer.echo(f"Сценарий загружен — частей: {len(chapters)}, слов: {total}")

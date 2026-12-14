@@ -245,3 +245,12 @@ class VideoProject:
 
     def stage(self, stage: Stage) -> StageState:
         return self.manifest.stages.setdefault(stage, StageState())
+
+
+def mark_user_topic(project: VideoProject) -> None:
+    """Тему задал человек, а не анализ ниш: этап niche пропускается."""
+    project.manifest.notes["topic_source"] = "user"
+    if project.stage(Stage.NICHE).status != "done":
+        project.set_stage(Stage.NICHE, "skipped")
+    else:
+        project.save()
