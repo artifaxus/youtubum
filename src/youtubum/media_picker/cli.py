@@ -112,10 +112,11 @@ def _plan(project: VideoProject, settings: Settings, only, force) -> None:
 
 def _fetch(project: VideoProject, settings: Settings, only, force, sources: str | None) -> None:
     srcs, client = make_sources(settings, project, sources)
+    searcher = Searcher(srcs, on_progress=_echo)
     try:
         report = fetch_media(
             project,
-            Searcher(srcs, on_progress=_echo),
+            searcher,
             client,
             only=only,
             force=force,
@@ -127,6 +128,12 @@ def _fetch(project: VideoProject, settings: Settings, only, force, sources: str 
         f"Скачано {report.downloaded}, оставлено {report.kept}, поисковых запросов "
         f"{report.searches}. Авторы и лицензии: media/credits.md"
     )
+    if report.missing and set(srcs) <= searcher.disabled:
+        # Иначе этап «успешен», а монтаж потом падает с непонятным «нет кадров»
+        raise MediaError(
+            "Все источники кадров выключены из-за ошибок (см. ⚠ выше): "
+            "проверьте PEXELS_API_KEY и PIXABAY_API_KEY в .env и интернет"
+        )
     if report.missing:
         miss = ", ".join(f"{c}.{s}" for c, s in report.missing[:20])
         more = "…" if len(report.missing) > 20 else ""

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from youtubum.core.api_errors import gemini_errors
 from youtubum.core.project import Stage, VideoProject
 
 SAMPLE_RATE = 24000
@@ -172,11 +173,12 @@ class GeminiSpeaker:
         last_error: Exception | None = None
         # Сетевые ошибки и 5xx повторяет SDK; здесь — повтор, если пришёл ответ без аудио.
         for attempt in range(self.attempts):
-            response = self._client.models.generate_content(
-                model=self.model,
-                contents=[types.Content(role="user", parts=[part])],
-                config=config,
-            )
+            with gemini_errors(VoiceError, self.model):
+                response = self._client.models.generate_content(
+                    model=self.model,
+                    contents=[types.Content(role="user", parts=[part])],
+                    config=config,
+                )
             for cand in response.candidates or []:
                 for p in (cand.content.parts if cand.content else None) or []:
                     if p.inline_data and p.inline_data.data:

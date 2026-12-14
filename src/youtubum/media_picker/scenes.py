@@ -20,6 +20,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from youtubum.core.api_errors import claude_errors
 from youtubum.core.project import Chapter, VideoProject
 
 Progress = Callable[[str], None]
@@ -222,13 +223,20 @@ class ClaudeScenePlanner:
         self._client = anthropic.Anthropic(api_key=api_key, max_retries=4)
 
     def plan(self, prompt: str) -> SceneDrafts:
-        response = self._client.messages.parse(
+        with claude_errors(SceneError, self.model):
+            return self._plan(prompt)
+
+    def _plan(self, prompt: str) -> SceneDrafts:
+        # Потоком: SDK отказывается слать без потока запрос с max_tokens > ~21 тыс.
+        # («Streaming is required for operations that may take longer than 10 minutes»).
+        with self._client.messages.stream(
             model=self.model,
             max_tokens=32000,
             output_config={"effort": self.effort},
             messages=[{"role": "user", "content": prompt}],
             output_format=SceneDrafts,
-        )
+        ) as stream:
+            response = stream.get_final_message()
         self.usage.add(response.usage.input_tokens, response.usage.output_tokens)
         if response.stop_reason == "refusal":
             raise SceneError("Claude отказался делать раскадровку (refusal)")
