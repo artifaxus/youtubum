@@ -12,6 +12,7 @@ dependencies = [
     "anthropic>=2.20",
     "google-genai>=3.9",
     "httpx2>=2.18",
+    "python-telegram-bot>=22.5",
 ]
 
 [project.optional-dependencies]

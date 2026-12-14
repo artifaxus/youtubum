@@ -67,6 +67,13 @@ class Settings(BaseSettings):
     youtube_api_key: SecretStr | None = Field(default=None, alias="YOUTUBE_API_KEY")
     telegram_bot_token: SecretStr | None = Field(default=None, alias="TELEGRAM_BOT_TOKEN")
     telegram_allowed_users: str = Field(default="", alias="TELEGRAM_ALLOWED_USERS")
+    # Свой сервер Bot API (telegram-bot-api) вместо api.telegram.org: снимает лимиты
+    # на файлы (20 МБ скачать / 50 МБ отправить → 2000 МБ). Например http://localhost:8081
+    telegram_api_url: str | None = Field(default=None, alias="TELEGRAM_API_URL")
+    # Прокси для связи с Telegram, например http://127.0.0.1:8080
+    telegram_proxy: str | None = Field(default=None, alias="TELEGRAM_PROXY")
+    # Сколько задач бота (сценарий, рендер…) выполнять одновременно; остальные ждут в очереди
+    bot_max_jobs: int = Field(default=1, alias="YOUTUBUM_BOT_MAX_JOBS")
 
     @field_validator("home")
     @classmethod

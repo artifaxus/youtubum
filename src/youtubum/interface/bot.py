@@ -1,0 +1,784 @@
+"""Telegram-бот YouTubum: управление конвейером с телефона.
+
+Бот работает на том же компьютере, где лежат папки видео, музыка и FFmpeg,
+и сам опрашивает Telegram (long polling): ни сервер, ни webhook не нужны.
+Пользоваться им могут только Telegram id из `TELEGRAM_ALLOWED_USERS`;
+остальным бот отвечает их id и больше ничего не делает.
+
+Каждый этап (сценарий, озвучка, кадры, монтаж) запускается как команда CLI в
+фоне (см. jobs.py); бот раз в несколько секунд обновляет сообщение о ходе
+работы, а по окончании присылает итог и файлы.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import io
+import logging
+import os
+import shutil
+from pathlib import Path
+
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+)
+from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    TypeHandler,
+    filters,
+)
+
+from youtubum.core.config import Settings
+from youtubum.core.project import ProjectError, VideoProject
+from youtubum.core.prompts import PromptError, PromptRegistry
+from youtubum.voiceover.importer import AUDIO_EXTENSIONS, import_voiceover
+from youtubum.voiceover.tts import VoiceError
+
+from .jobs import Job, JobError, JobManager, JobState
+from .pipeline import (
+    ACTIONS,
+    build_steps,
+    human_size,
+    minutes,
+    missing_requirements,
+    parse_chapter_caption,
+    project_card,
+    result_files,
+    script_bundle,
+)
+from .state import BotState, parse_allowed_users
+
+log = logging.getLogger("youtubum.bot")
+
+# Лимиты обычного Bot API; со своим сервером (TELEGRAM_API_URL) — до 2000 МБ
+MB = 1024 * 1024
+CLOUD_DOWNLOAD_LIMIT = 20 * MB
+CLOUD_UPLOAD_LIMIT = 50 * MB
+LOCAL_LIMIT = 2000 * MB
+PROGRESS_EVERY = 6.0  # секунд между обновлениями сообщения о ходе работы
+MAX_TEXT = 3800
+MIME_EXT = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
+}  # у Telegram предел 4096 символов на сообщение
+
+HELP = """YouTubum — делаю ролики по шагам.
+
+Начать:
+/new Название ролика — новый ролик (спрошу промпт плана)
+/projects — выбрать ролик из готовых
+/project — карточка текущего ролика и кнопки этапов
+
+Этапы для текущего ролика:
+/all — всё сразу: сценарий → озвучка → кадры → монтаж
+/script — план и главы
+/voice — озвучка глав (Gemini TTS)
+/media — раскадровка и кадры со стоков
+/montage — собрать MP4 и файлы для ручного монтажа
+/export — только файлы для ручного монтажа
+
+Своя озвучка: пришлите аудиофайл (mp3, wav, m4a, ogg, opus, flac). В подписи
+можно указать номер части, например «3», или «весь» — для озвучки всего ролика.
+
+/text — прислать сценарий одним файлом
+/jobs — что сейчас выполняется
+/cancel — остановить задачу текущего ролика
+/id — ваш Telegram id"""
+
+COMMANDS = [
+    BotCommand("new", "Новый ролик"),
+    BotCommand("projects", "Выбрать ролик"),
+    BotCommand("project", "Текущий ролик и этапы"),
+    BotCommand("all", "Всё сразу"),
+    BotCommand("script", "Сценарий"),
+    BotCommand("voice", "Озвучка"),
+    BotCommand("media", "Кадры"),
+    BotCommand("montage", "Монтаж"),
+    BotCommand("export", "Файлы для ручного монтажа"),
+    BotCommand("text", "Сценарий одним файлом"),
+    BotCommand("jobs", "Что выполняется"),
+    BotCommand("cancel", "Остановить задачу"),
+    BotCommand("help", "Помощь"),
+]
+
+
+def project_key(project_id: str) -> str:
+    """Короткий ключ папки для кнопок (у callback_data предел 64 байта)."""
+    return hashlib.sha1(project_id.encode("utf-8")).hexdigest()[:10]
+
+
+def _cut(text: str, limit: int = MAX_TEXT) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+class YouTubumBot:
+    def __init__(self, settings: Settings, *, cwd: Path | None = None):
+        self.settings = settings
+        self.allowed = parse_allowed_users(settings.telegram_allowed_users)
+        self.state = BotState(settings.home / "bot_state.json")
+        self.local_api = bool(settings.telegram_api_url)
+        self.download_limit = LOCAL_LIMIT if self.local_api else CLOUD_DOWNLOAD_LIMIT
+        self.upload_limit = LOCAL_LIMIT if self.local_api else CLOUD_UPLOAD_LIMIT
+        self.jobs = JobManager(
+            max_jobs=settings.bot_max_jobs,
+            cwd=cwd or Path.cwd(),
+            on_update=self._on_job_update,
+            on_finish=self._on_job_finish,
+            # дочерние команды должны видеть ту же папку данных, что и бот
+            env={**os.environ, "YOUTUBUM_HOME": str(settings.home)},
+        )
+        self._status_msgs: dict[int, Message] = {}
+        self._status_text: dict[int, str] = {}
+        self._ticker: asyncio.Task[None] | None = None
+        self.app = self._build_app()
+
+    # --- сборка приложения -------------------------------------------------------
+
+    def _build_app(self) -> Application:
+        if not self.settings.telegram_bot_token:
+            raise ValueError("Не задан TELEGRAM_BOT_TOKEN в .env (токен выдаёт @BotFather)")
+        b = (
+            ApplicationBuilder()
+            .token(self.settings.telegram_bot_token.get_secret_value())
+            .read_timeout(30)
+            .write_timeout(60)
+            .media_write_timeout(1800)  # большие файлы уходят долго
+            .post_init(self._post_init)
+            .post_shutdown(self._post_shutdown)
+        )
+        if self.settings.telegram_api_url:
+            url = self.settings.telegram_api_url.rstrip("/")
+            b = b.base_url(f"{url}/bot").base_file_url(f"{url}/file/bot").local_mode(True)
+        if self.settings.telegram_proxy:
+            b = b.proxy(self.settings.telegram_proxy).get_updates_proxy(
+                self.settings.telegram_proxy
+            )
+        app = b.build()
+
+        app.add_handler(TypeHandler(Update, self._gate), group=-1)
+        commands = {
+            "start": self.cmd_start,
+            "help": self.cmd_start,
+            "id": self.cmd_id,
+            "new": self.cmd_new,
+            "projects": self.cmd_projects,
+            "project": self.cmd_project,
+            "status": self.cmd_project,
+            "text": self.cmd_text,
+            "jobs": self.cmd_jobs,
+            "cancel": self.cmd_cancel,
+        }
+        for name, handler in commands.items():
+            app.add_handler(CommandHandler(name, handler))
+        for action in ACTIONS:
+            app.add_handler(CommandHandler(action, self._action_command(action)))
+        app.add_handler(CallbackQueryHandler(self.on_button))
+        audio = filters.AUDIO | filters.VOICE | filters.Document.ALL
+        app.add_handler(MessageHandler(audio, self.on_audio))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text))
+        app.add_error_handler(self._on_error)
+        return app
+
+    async def _post_init(self, app: Application) -> None:
+        with contextlib.suppress(TelegramError):
+            await app.bot.set_my_commands(COMMANDS)
+        self._ticker = asyncio.create_task(self._tick())
+        me = await app.bot.get_me()
+        log.info("Бот @%s запущен. Разрешённые id: %s", me.username, sorted(self.allowed) or "—")
+        if not self.allowed:
+            log.warning(
+                "TELEGRAM_ALLOWED_USERS пуст: бот никого не пустит. Напишите ему — "
+                "он ответит вашим id, впишите его в .env и перезапустите бота"
+            )
+
+    async def _post_shutdown(self, app: Application) -> None:
+        if self._ticker:
+            self._ticker.cancel()
+        await self.jobs.shutdown()
+
+    def run(self) -> None:
+        self.app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+
+    # --- доступ ----------------------------------------------------------------
+
+    async def _gate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        if user and user.id in self.allowed:
+            return
+        who = f"{user.id} (@{user.username})" if user else "неизвестно"
+        log.warning("Нет доступа: %s", who)
+        if update.callback_query:
+            with contextlib.suppress(TelegramError):
+                await update.callback_query.answer("Нет доступа")
+        elif (
+            update.effective_message
+            and user
+            and update.effective_chat
+            and update.effective_chat.type == "private"
+        ):
+            await update.effective_message.reply_text(
+                f"Нет доступа. Ваш Telegram id: {user.id}\n"
+                "Попросите владельца бота добавить его в TELEGRAM_ALLOWED_USERS."
+            )
+        raise ApplicationHandlerStop
+
+    async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        log.error("Ошибка при обработке сообщения", exc_info=context.error)
+        if isinstance(update, Update) and update.effective_message:
+            with contextlib.suppress(TelegramError):
+                await update.effective_message.reply_text(f"Что-то пошло не так: {context.error}")
+
+    # --- папки видео -----------------------------------------------------------
+
+    def _projects(self) -> list[VideoProject]:
+        out = []
+        for root in VideoProject.list(self.settings.projects_dir):
+            with contextlib.suppress(ProjectError, ValueError):
+                out.append(VideoProject.load(root))
+        out.sort(key=lambda p: p.manifest.updated_at, reverse=True)
+        return out
+
+    def _by_key(self, key: str) -> VideoProject | None:
+        for root in VideoProject.list(self.settings.projects_dir):
+            if project_key(root.name) == key:
+                with contextlib.suppress(ProjectError, ValueError):
+                    return VideoProject.load(root)
+        return None
+
+    def _current(self, user_id: int) -> VideoProject | None:
+        pid = self.state.current(user_id)
+        if not pid:
+            return None
+        try:
+            return VideoProject.load(self.settings.projects_dir / pid)
+        except (ProjectError, ValueError):
+            self.state.set_current(user_id, None)
+            return None
+
+    def _card_keyboard(self, project: VideoProject) -> InlineKeyboardMarkup:
+        key = project_key(project.manifest.id)
+        btn = {a: InlineKeyboardButton(ACTIONS[a].button, callback_data=f"run:{a}:{key}")
+               for a in ACTIONS}  # fmt: skip
+        rows = [
+            [btn["all"]],
+            [btn["script"], btn["voice"]],
+            [btn["media"], btn["montage"]],
+            [btn["export"], InlineKeyboardButton("📄 Текст", callback_data=f"text:{key}")],
+            [InlineKeyboardButton("🔄 Обновить", callback_data=f"card:{key}")],
+        ]
+        job = self.jobs.for_project(project.manifest.id)
+        if job:
+            rows.insert(0, [InlineKeyboardButton(f"⏹ Остановить «{job.title}»",
+                                                 callback_data=f"stop:{job.id}")])  # fmt: skip
+        return InlineKeyboardMarkup(rows)
+
+    def _card_text(self, project: VideoProject) -> str:
+        text = project_card(project)
+        job = self.jobs.for_project(project.manifest.id)
+        if job:
+            text += f"\n\n🔄 Идёт: {job.title} ({minutes(job.elapsed)})"
+        return text
+
+    async def _send_card(self, message: Message, project: VideoProject) -> None:
+        await message.reply_text(
+            _cut(self._card_text(project)), reply_markup=self._card_keyboard(project)
+        )
+
+    async def _need_project(self, update: Update) -> VideoProject | None:
+        project = self._current(update.effective_user.id)
+        if project is None:
+            await update.effective_message.reply_text(
+                "Ролик не выбран. Создайте новый: /new Название — или выберите: /projects"
+            )
+        return project
+
+    # --- команды ----------------------------------------------------------------
+
+    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(HELP)
+
+    async def cmd_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(f"Ваш Telegram id: {update.effective_user.id}")
+
+    async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        title = " ".join(context.args or []).strip()
+        if not title:
+            context.user_data["await"] = "new_title"
+            await update.effective_message.reply_text("Как называется ролик? Напишите название.")
+            return
+        await self._ask_plan(update.effective_message, context, title)
+
+    async def _ask_plan(
+        self, message: Message, context: ContextTypes.DEFAULT_TYPE, title: str
+    ) -> None:
+        reg = PromptRegistry(self.settings.prompts_dir)
+        plans = reg.plans
+        if not plans:
+            await message.reply_text(
+                "Нет ни одного промпта плана. Добавьте их на компьютере:\n"
+                "youtubum prompts add-chapter …\nyoutubum prompts add-plan …"
+            )
+            return
+        context.user_data["new_title"] = title
+        rows = []
+        for p in plans:
+            label = f"{p.title} ({p.target_minutes} мин)" if p.target_minutes else p.title
+            rows.append([InlineKeyboardButton(label, callback_data=f"new:{p.id}")])
+        rows.append([InlineKeyboardButton("Отмена", callback_data="new:-")])
+        await message.reply_text(
+            f"«{title}»: по какому промпту плана писать?", reply_markup=InlineKeyboardMarkup(rows)
+        )
+
+    async def _create_project(
+        self, message: Message, context: ContextTypes.DEFAULT_TYPE, user_id: int, plan_id: str
+    ) -> None:
+        title = context.user_data.pop("new_title", None)
+        if not title:
+            await message.edit_text("Название потерялось — начните заново: /new Название")
+            return
+        s = self.settings
+        try:
+            plan = PromptRegistry(s.prompts_dir).get_plan(plan_id)
+            project = VideoProject.create(
+                s.projects_dir,
+                title,
+                llm_model=s.llm_model,
+                tts_model=s.tts_model,
+                tts_voice=s.tts_voice,
+                plan_prompt_id=plan.id,
+                chapter_prompt_id=plan.chapter_prompt,
+                target_minutes=plan.target_minutes,
+            )
+        except (PromptError, ProjectError, OSError) as exc:
+            await message.edit_text(f"Не получилось создать ролик: {exc}")
+            return
+        self.state.set_current(user_id, project.manifest.id)
+        await message.edit_text(f"Создан ролик «{title}» ({plan.title}).")
+        await message.reply_text(
+            _cut(self._card_text(project) + "\n\nДальше — «Всё сразу» или по одному этапу."),
+            reply_markup=self._card_keyboard(project),
+        )
+
+    async def cmd_projects(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        projects = self._projects()[:15]
+        if not projects:
+            await update.effective_message.reply_text("Роликов пока нет. Создайте: /new Название")
+            return
+        current = self.state.current(update.effective_user.id)
+        rows = []
+        for p in projects:
+            mark = "• " if p.manifest.id == current else ""
+            busy = " 🔄" if self.jobs.for_project(p.manifest.id) else ""
+            label = _cut(f"{mark}{p.manifest.title}{busy}", 60)
+            key = project_key(p.manifest.id)
+            rows.append([InlineKeyboardButton(label, callback_data=f"sel:{key}")])
+        await update.effective_message.reply_text(
+            "Выберите ролик:", reply_markup=InlineKeyboardMarkup(rows)
+        )
+
+    async def cmd_project(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        project = await self._need_project(update)
+        if project:
+            await self._send_card(update.effective_message, project)
+
+    async def cmd_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        project = await self._need_project(update)
+        if project:
+            await self._send_script(update.effective_chat.id, project)
+
+    async def _send_script(self, chat_id: int, project: VideoProject) -> None:
+        bundle = script_bundle(project)
+        bot = self.app.bot
+        if bundle is None:
+            await bot.send_message(chat_id, "Сценария ещё нет: /script")
+            return
+        data = io.BytesIO(bundle.encode("utf-8"))
+        await bot.send_document(
+            chat_id,
+            document=data,
+            filename=f"{project.manifest.id}-сценарий.md",
+            caption=_cut(f"Сценарий «{project.manifest.title}»", 1000),
+        )
+
+    async def cmd_jobs(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        active = sorted(self.jobs.active(), key=lambda j: j.id)
+        if not active:
+            await update.effective_message.reply_text("Сейчас ничего не выполняется.")
+            return
+        lines, rows = [], []
+        for job in active:
+            if job.state == JobState.RUNNING:
+                where = f"идёт {minutes(job.elapsed)}"
+            else:
+                where = f"в очереди, впереди {self.jobs.queue_position(job)}"
+            lines.append(f"№{job.id} {job.title} — {job.project_id}: {where}")
+            rows.append([InlineKeyboardButton(f"⏹ Остановить №{job.id}",
+                                              callback_data=f"stop:{job.id}")])  # fmt: skip
+        await update.effective_message.reply_text(
+            "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows)
+        )
+
+    async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        context.user_data.pop("await", None)
+        context.user_data.pop("pending_audio", None)
+        project = self._current(update.effective_user.id)
+        job = self.jobs.for_project(project.manifest.id) if project else None
+        if job and self.jobs.cancel(job):
+            await update.effective_message.reply_text(f"Останавливаю «{job.title}»…")
+        else:
+            await update.effective_message.reply_text("Для текущего ролика ничего не выполняется.")
+
+    def _action_command(self, action: str):
+        async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+            project = await self._need_project(update)
+            if project:
+                await self._start_job(
+                    update.effective_message, update.effective_user.id, project, action
+                )
+
+        return handler
+
+    # --- задачи ----------------------------------------------------------------
+
+    async def _start_job(
+        self, message: Message, user_id: int, project: VideoProject, action: str
+    ) -> None:
+        a = ACTIONS[action]
+        missing = missing_requirements(action, self.settings, project)
+        if missing:
+            await message.reply_text(
+                f"Не могу запустить «{a.title}»: не хватает\n• "
+                + "\n• ".join(missing)
+                + "\n\nПосле правки .env перезапустите бота."
+            )
+            return
+        job = Job(
+            project_id=project.manifest.id,
+            project_root=project.root,
+            action=action,
+            title=a.title,
+            steps=build_steps(action, project.root),
+            chat_id=message.chat_id,
+            user_id=user_id,
+        )
+        status = await message.reply_text(
+            f"🕓 {a.title} — «{project.manifest.title}»: {a.description}."
+        )
+        try:
+            self.jobs.submit(job)
+        except JobError as exc:
+            await status.edit_text(str(exc))
+            return
+        self._status_msgs[job.id] = status
+        ahead = self.jobs.queue_position(job)
+        if ahead:
+            self._status_text[job.id] = f"{status.text}\nВ очереди, впереди задач: {ahead}"
+        else:
+            self._status_text[job.id] = status.text
+        if not job.active or job.state == JobState.RUNNING:
+            return  # уже идёт или закончилась: сообщение обновят обработчики задачи
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(
+                self._status_text[job.id],
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⏹ Остановить", callback_data=f"stop:{job.id}")]]
+                ),
+            )
+
+    def _progress_text(self, job: Job) -> str:
+        if job.state == JobState.QUEUED:
+            return f"🕓 {job.title} — {job.project_id}: в очереди"
+        step = job.step
+        n = len(job.steps)
+        where = f"шаг {job.step_index + 1}/{n}: {step.title}" if step and n > 1 else ""
+        head = f"🔄 {job.title} — {job.project_id}"
+        head += f"\n{where}, {minutes(job.elapsed)}" if where else f"\n{minutes(job.elapsed)}"
+        tail = "\n".join(_cut(line, 300) for line in job.tail(8))
+        return _cut(f"{head}\n\n{tail}" if tail else head)
+
+    async def _edit_status(self, job: Job, text: str, final: bool = False) -> None:
+        msg = self._status_msgs.get(job.id)
+        if msg is None or self._status_text.get(job.id) == text:
+            return
+        markup = None
+        if not final:
+            markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⏹ Остановить", callback_data=f"stop:{job.id}")]]
+            )
+        try:
+            await msg.edit_text(text, reply_markup=markup)
+            self._status_text[job.id] = text
+        except RetryAfter as exc:
+            await asyncio.sleep(float(getattr(exc, "retry_after", 5)))
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                log.debug("Не удалось обновить сообщение: %s", exc)
+
+    async def _on_job_update(self, job: Job) -> None:
+        await self._edit_status(job, self._progress_text(job))
+
+    async def _tick(self) -> None:
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY)
+            for job in self.jobs.active():
+                if job.state == JobState.RUNNING:
+                    with contextlib.suppress(TelegramError):
+                        await self._edit_status(job, self._progress_text(job))
+
+    async def _on_job_finish(self, job: Job) -> None:
+        took = minutes(job.elapsed)
+        tail = "\n".join(_cut(line, 300) for line in job.tail(10))
+        if job.state == JobState.DONE:
+            head = f"✅ {job.title} — готово за {took}"
+        elif job.state == JobState.CANCELLED:
+            head = f"⏹ {job.title} — остановлено"
+        else:
+            head = f"❌ {job.title} — ошибка"
+        await self._edit_status(job, _cut(f"{head}\n\n{tail}" if tail else head), final=True)
+        self._status_msgs.pop(job.id, None)
+        self._status_text.pop(job.id, None)
+
+        bot = self.app.bot
+        try:
+            project = VideoProject.load(job.project_root)
+        except (ProjectError, ValueError):
+            await bot.send_message(job.chat_id, head)
+            return
+        lines = [f"{head}: «{project.manifest.title}»"]
+        if job.state == JobState.FAILED and job.error:
+            lines.append(f"\n{job.error}")
+        if job.state == JobState.CANCELLED and job.action in ("montage", "export", "all"):
+            lines.append("Готовые кадры сохранены: следующий запуск продолжит с места остановки.")
+        for s in job.skipped:
+            lines.append(f"Пропущено — {s}")
+        lines.append("")
+        lines.append(self._card_text(project))
+        await bot.send_message(
+            job.chat_id, _cut("\n".join(lines)), reply_markup=self._card_keyboard(project)
+        )
+        if job.state != JobState.DONE:
+            return
+        if job.action in ("script", "all"):
+            await self._send_script(job.chat_id, project)
+        for f in result_files(project, job.action):
+            await self._send_file(job.chat_id, f.path, f.caption)
+
+    async def _send_file(self, chat_id: int, path: Path, caption: str) -> None:
+        bot = self.app.bot
+        size = path.stat().st_size
+        if size > self.upload_limit:
+            await bot.send_message(
+                chat_id,
+                f"{caption}: {human_size(size)} — больше, чем бот может отправить "
+                f"({human_size(self.upload_limit)}). Файл на компьютере:\n{path}",
+            )
+            return
+        try:
+            with path.open("rb") as fh:
+                if path.suffix.lower() == ".mp4":
+                    await bot.send_video(
+                        chat_id, video=fh, caption=caption, supports_streaming=True,
+                        filename=path.name,
+                    )  # fmt: skip
+                else:
+                    await bot.send_document(chat_id, document=fh, caption=caption,
+                                            filename=path.name)  # fmt: skip
+        except TelegramError as exc:
+            await bot.send_message(chat_id, f"{caption}: не удалось отправить ({exc}).\n{path}")
+
+    # --- кнопки -----------------------------------------------------------------
+
+    async def on_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        q = update.callback_query
+        data = q.data or ""
+        kind, _, rest = data.partition(":")
+        user_id = update.effective_user.id
+        msg = q.message
+
+        if kind == "new":
+            await q.answer()
+            if rest == "-":
+                context.user_data.pop("new_title", None)
+                await msg.edit_text("Отменено.")
+            else:
+                await self._create_project(msg, context, user_id, rest)
+            return
+
+        if kind == "stop":
+            job = self.jobs.jobs.get(int(rest)) if rest.isdigit() else None
+            if job and self.jobs.cancel(job):
+                await q.answer("Останавливаю…")
+            else:
+                await q.answer("Задача уже завершена")
+            return
+
+        if kind == "imp":
+            await q.answer()
+            await self._import_pending(msg, context, user_id, rest)
+            return
+
+        if kind in ("sel", "card", "text"):
+            project = self._by_key(rest)
+            if project is None:
+                await q.answer("Ролик не найден", show_alert=True)
+                return
+            await q.answer()
+            self.state.set_current(user_id, project.manifest.id)
+            if kind == "text":
+                await self._send_script(msg.chat_id, project)
+            elif kind == "card":
+                with contextlib.suppress(BadRequest):
+                    await msg.edit_text(
+                        _cut(self._card_text(project)), reply_markup=self._card_keyboard(project)
+                    )
+            else:
+                await self._send_card(msg, project)
+            return
+
+        if kind == "run":
+            action, _, key = rest.partition(":")
+            project = self._by_key(key)
+            if project is None or action not in ACTIONS:
+                await q.answer("Ролик не найден", show_alert=True)
+                return
+            await q.answer(ACTIONS[action].title)
+            self.state.set_current(user_id, project.manifest.id)
+            await self._start_job(msg, user_id, project, action)
+            return
+
+        await q.answer()
+
+    # --- текст -----------------------------------------------------------------
+
+    async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if context.user_data.pop("await", None) == "new_title":
+            await self._ask_plan(update.effective_message, context, update.effective_message.text)
+            return
+        await update.effective_message.reply_text(
+            "Не понял. Новый ролик: /new Название. Все команды: /help"
+        )
+
+    # --- своя озвучка -------------------------------------------------------------
+
+    async def on_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        m = update.effective_message
+        media = m.audio or m.voice or m.document
+        name = getattr(media, "file_name", None) or ""
+        ext = Path(name).suffix.lower()
+        if m.voice:
+            ext, name = ".ogg", f"voice-{m.message_id}.ogg"
+        elif not ext and media is not None:
+            ext = MIME_EXT.get(getattr(media, "mime_type", None) or "", "")
+            name = f"audio-{m.message_id}{ext}"
+        if ext not in AUDIO_EXTENSIONS:
+            await m.reply_text(
+                "Это не похоже на аудио. Подходят: " + ", ".join(sorted(AUDIO_EXTENSIONS))
+            )
+            return
+        project = await self._need_project(update)
+        if project is None:
+            return
+        size = media.file_size or 0
+        if size > self.download_limit:
+            await m.reply_text(
+                f"Файл {human_size(size)}, а бот может скачать не больше "
+                f"{human_size(self.download_limit)} (ограничение Telegram).\n"
+                "Варианты: сжать (например, в .opus или .m4a 64–96 кбит/с — час речи займёт "
+                "≈30–40 МБ, поэтому длинный ролик лучше присылать по частям), загрузить на "
+                "компьютере командой `youtubum voice import`, или поднять свой сервер Bot API "
+                "(TELEGRAM_API_URL) — тогда лимит 2 ГБ."
+            )
+            return
+        context.user_data["pending_audio"] = {
+            "file_id": media.file_id,
+            "name": name or f"audio{ext}",
+            "project": project.manifest.id,
+        }
+        target = parse_chapter_caption(m.caption)
+        chapters = project.manifest.chapters
+        if target is not None and (target == 0 or any(c.index == target for c in chapters)):
+            note = await m.reply_text("Загружаю…")
+            await self._import_pending(note, context, update.effective_user.id, str(target))
+            return
+        rows = [[InlineKeyboardButton("🎧 На весь ролик", callback_data="imp:0")]]
+        row: list[InlineKeyboardButton] = []
+        for c in chapters:
+            row.append(InlineKeyboardButton(f"Часть {c.index}", callback_data=f"imp:{c.index}"))
+            if len(row) == 4:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton("Отмена", callback_data="imp:-")])
+        await m.reply_text(
+            f"Куда поставить «{name}» в ролике «{project.manifest.title}»?",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    async def _import_pending(
+        self, msg: Message, context: ContextTypes.DEFAULT_TYPE, user_id: int, choice: str
+    ) -> None:
+        pending = context.user_data.pop("pending_audio", None)
+        if choice == "-" or not pending:
+            lost = "Файл потерялся — пришлите его снова."
+            await msg.edit_text("Отменено." if choice == "-" else lost)
+            return
+        try:
+            project = VideoProject.load(self.settings.projects_dir / pending["project"])
+        except (ProjectError, ValueError) as exc:
+            await msg.edit_text(f"Ролик не найден: {exc}")
+            return
+        busy = self.jobs.for_project(project.manifest.id)
+        if busy:
+            await msg.edit_text(f"Сейчас идёт «{busy.title}» — пришлите файл, когда закончится.")
+            return
+        chapter = int(choice) or None
+        incoming = project.root / "audio" / ".incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        safe = Path(pending["name"]).name or "audio"
+        dest = incoming / safe
+        try:
+            await msg.edit_text("Скачиваю файл…")
+            tg_file = await self.app.bot.get_file(pending["file_id"])
+            await tg_file.download_to_drive(dest)
+            duration = await asyncio.to_thread(import_voiceover, project, dest, chapter)
+        except (TelegramError, VoiceError, ProjectError, OSError) as exc:
+            await msg.edit_text(f"Не получилось загрузить озвучку: {exc}")
+            return
+        finally:
+            shutil.rmtree(incoming, ignore_errors=True)
+        what = f"части {chapter}" if chapter else "всего ролика"
+        project = VideoProject.load(project.root)
+        await msg.edit_text(f"🎙 Загружена озвучка {what}: {minutes(duration)}.")
+        await self._send_card(msg, project)
+
+
+def run_bot(settings: Settings) -> None:
+    logging.basicConfig(
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
+    )
+    # httpx пишет каждый запрос вместе с URL, а в URL — токен бота
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    YouTubumBot(settings).run()

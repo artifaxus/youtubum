@@ -1,4 +1,4 @@
-"""Общий CLI: `youtubum project ...` и `youtubum prompts ...`.
+"""Общий CLI: `youtubum project ...`, `youtubum prompts ...` и `youtubum bot`.
 
 Модули по мере появления добавляют сюда свои группы команд
 (`youtubum script ...`, `youtubum media ...` и т. д.).
@@ -176,6 +176,22 @@ def prompts_render_plan(plan_id: str, topic: str) -> None:
     try:
         typer.echo(_registry().render_plan(plan_id, topic))
     except PromptError as exc:
+        _fail(exc)
+
+
+# --- bot -------------------------------------------------------------------
+
+
+@app.command("bot")
+def bot() -> None:
+    """Запустить Telegram-бота (работает, пока открыто это окно; Ctrl+C — остановить)."""
+    from youtubum.interface.bot import run_bot
+    from youtubum.interface.state import AccessError
+
+    settings = get_settings()
+    try:
+        run_bot(settings)
+    except (AccessError, ValueError) as exc:
         _fail(exc)
 
 
