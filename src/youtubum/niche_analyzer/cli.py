@@ -23,7 +23,7 @@ from .analyzer import (
     report_summary,
     save_report,
 )
-from .ideas import ClaudeIdeaWriter, IdeaWriter
+from .ideas import ClaudeIdeaWriter, GeminiIdeaWriter, IdeaWriter
 from .youtube import (
     DAILY_QUOTA,
     QuotaTracker,
@@ -76,9 +76,18 @@ def make_api(settings: Settings, client=None) -> YouTubeAPI:
 
 
 def make_writer(settings: Settings) -> IdeaWriter | None:
-    """Claude для подбора тем; без ключа — None (темы из подсказок поиска)."""
-    if not settings.anthropic_api_key:
+    """Claude или Gemini для подбора тем; без ключей — None (темы из подсказок поиска)."""
+    helper = settings.helper
+    if helper is None:
         return None
+    if helper == "gemini":
+        assert settings.gemini_api_key
+        return GeminiIdeaWriter(
+            settings.gemini_text_model,
+            api_key=settings.gemini_api_key.get_secret_value(),
+            effort=settings.niche_effort,
+        )
+    assert settings.anthropic_api_key
     return ClaudeIdeaWriter(
         settings.llm_model,
         api_key=settings.anthropic_api_key.get_secret_value(),

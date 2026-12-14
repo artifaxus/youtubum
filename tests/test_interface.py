@@ -7,6 +7,7 @@ from youtubum.core.config import Settings
 from youtubum.core.project import VideoProject
 from youtubum.interface.jobs import Job, JobError, JobManager, JobState, Step
 from youtubum.interface.pipeline import (
+    ACTIONS,
     build_steps,
     parse_chapter_caption,
     project_card,
@@ -313,4 +314,107 @@ def test_script_step_skipped_when_ready(scripted):
     from youtubum.interface.pipeline import missing_requirements
 
     assert missing_requirements("script", s, scripted) == []
-    assert missing_requirements("media", s, scripted)
+    # без Claude раскадровку делает Gemini
+    assert missing_requirements("media", s, scripted) == []
+    none = Settings(YOUTUBUM_HOME=str(scripted.root), ANTHROPIC_API_KEY=None, GEMINI_API_KEY=None)
+    assert any("раскадровки" in m for m in missing_requirements("media", none, scripted))
+
+
+# --- инструменты: можно выключить по отдельности -------------------------------------
+
+
+def test_tool_flags_from_env_words(tmp_path):
+    s = Settings(
+        YOUTUBUM_HOME=str(tmp_path),
+        _env_file=None,
+        YOUTUBUM_TOOL_SCRIPT="off",
+        YOUTUBUM_TOOL_VOICE="выкл",
+        YOUTUBUM_TOOL_MEDIA="",
+    )
+    assert not s.tool_script and not s.tool_voice
+    assert s.tool_media and s.tool_niche  # пусто или не задано — включён
+
+
+def test_helper_llm_choice(tmp_path):
+    def make(**kw):
+        return Settings(YOUTUBUM_HOME=str(tmp_path), _env_file=None, **kw)
+
+    assert make().helper is None
+    assert make(GEMINI_API_KEY="g").helper == "gemini"
+    assert make(ANTHROPIC_API_KEY="a", GEMINI_API_KEY="g").helper == "claude"
+    assert make(ANTHROPIC_API_KEY="a", GEMINI_API_KEY="g", YOUTUBUM_HELPER_LLM="gemini").helper == (
+        "gemini"
+    )
+    assert make(GEMINI_API_KEY="g", YOUTUBUM_HELPER_LLM="claude").helper is None
+
+
+def test_disabled_tools_in_bot_steps(setup, tmp_path):
+    from youtubum.interface.pipeline import describe, disabled_message
+
+    project, _ = setup
+    s = Settings(
+        YOUTUBUM_HOME=str(tmp_path),
+        _env_file=None,
+        YOUTUBUM_TOOL_SCRIPT="off",
+        YOUTUBUM_TOOL_MEDIA="off",
+    )
+    assert [st.title for st in build_steps("all", project.root, s)] == ["Озвучка", "Монтаж"]
+    assert describe("all", s) == "озвучка → монтаж"
+    assert "/paste" in disabled_message("script", s)
+    assert "/tools" in disabled_message("media", s)
+    assert disabled_message("voice", s) is None
+    assert disabled_message("montage", s) is None
+
+
+def test_bot_tools_toggle(setup, tmp_path, monkeypatch):
+    from youtubum.core.envfile import read_env
+    from youtubum.interface.bot import YouTubumBot
+
+    project, _ = setup
+    env = tmp_path / "bot.env"
+    monkeypatch.setenv("YOUTUBUM_ENV_FILE", str(env))
+    settings = Settings(
+        YOUTUBUM_HOME=str(project.root.parent.parent),
+        _env_file=None,
+        TELEGRAM_BOT_TOKEN="123456:TEST",
+        TELEGRAM_ALLOWED_USERS="42",
+    )
+    bot = YouTubumBot(settings, cwd=tmp_path)
+    labels = [b.text for row in bot._card_keyboard(project).inline_keyboard for b in row]
+    assert ACTIONS["script"].button in labels
+
+    class Message:
+        async def edit_text(self, text, reply_markup=None):
+            self.text = text
+
+    class Query:
+        message = Message()
+        answers: list[str] = []
+
+        async def answer(self, text=None, show_alert=False):
+            self.answers.append(text)
+
+    q = Query()
+    asyncio.run(bot._toggle_tool(q, "script"))
+    assert q.answers == ["Сценарий (Claude): выключен"]
+    assert read_env(env)["YOUTUBUM_TOOL_SCRIPT"] == "off"
+    assert not bot.settings.tool_script
+    assert bot.jobs._env["YOUTUBUM_TOOL_SCRIPT"] == "off"  # дочерние команды узнают сразу
+    labels = [b.text for row in bot._card_keyboard(project).inline_keyboard for b in row]
+    assert ACTIONS["script"].button not in labels
+    text, keyboard = bot._tools_view()
+    assert "Сценарий (Claude) — выключен" in text
+    assert "▶️ Включить: Сценарий (Claude)" in [b.text for r in keyboard.inline_keyboard for b in r]
+
+
+def test_gemini_schema_is_inlined():
+    import json
+
+    from youtubum.core.gemini_text import inline_schema
+    from youtubum.media_picker.scenes import SceneDrafts
+
+    schema = inline_schema(SceneDrafts.model_json_schema())
+    text = json.dumps(schema)
+    assert "$ref" not in text and "$defs" not in text
+    wiki = schema["properties"]["scenes"]["items"]["properties"]["wiki_query"]
+    assert wiki["type"] == ["string", "null"]

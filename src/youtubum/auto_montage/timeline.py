@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import math
+import struct
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -179,6 +181,35 @@ def _voice_parts(
     return parts, spans, False
 
 
+BACKGROUND_FILE = "media/background.png"
+BACKGROUND_RGB = (17, 17, 20)  # почти чёрный
+
+
+def _png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    """Однотонная картинка PNG без сторонних библиотек."""
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    row = b"\x00" + bytes(rgb) * width
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(row * height, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def background_item(project: VideoProject, width: int, height: int) -> MediaItem:
+    """Тёмный фон вместо кадров: когда подбор кадров выключен (YOUTUBUM_TOOL_MEDIA=off)."""
+    path = project.path(BACKGROUND_FILE)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_png(width, height, BACKGROUND_RGB))
+    return MediaItem(file=BACKGROUND_FILE, kind="image", source="local")
+
+
 def build_timeline(
     project: VideoProject,
     probe: Probe,
@@ -188,7 +219,9 @@ def build_timeline(
     height: int = 1080,
     chapter_pause: float = 0.8,
     tail: float = 2.0,
+    background: bool = False,
 ) -> Timeline:
+    """background=True: если кадров нет совсем, каждая часть идёт на тёмном фоне."""
     voice, spans, whole = _voice_parts(project, probe, chapter_pause)
     voice_end = max(p.start + p.duration for p in voice)
     duration = voice_end + tail
@@ -214,6 +247,13 @@ def build_timeline(
         length = span.end - span.start
         for frac, item in zip(fractions, items, strict=True):
             starts.append((span.start + frac * length, ch, item))
+    if not starts and background:
+        item = background_item(project, width, height)
+        warnings.append("Кадров нет: ролик собран на тёмном фоне (подбор кадров выключен)")
+        if spans:
+            starts = [(span.start, by_index[span.index], item) for span in spans]
+        else:
+            starts = [(0.0, Chapter(index=1, title=project.manifest.title), item)]
     if not starts:
         raise MontageError("Нет ни одного кадра: сначала `youtubum media all`")
 

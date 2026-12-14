@@ -156,6 +156,21 @@ class FakeApis:
         text = " ".join(
             p.get("text", "") for c in body.get("contents", []) for p in c.get("parts", [])
         )
+        gen = body.get("generationConfig") or {}
+        if gen.get("responseMimeType") == "application/json":  # раскадровка без Claude
+            props = (gen.get("responseJsonSchema") or {}).get("properties", {})
+            if "scenes" not in props:
+                raise AssertionError(f"Неизвестная схема Gemini: {list(props)}")
+            answer = json.dumps(FakeApis._scenes(text))
+            return {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": answer}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20},
+            }
         audio = tone_wav(max(0.3, len(text.split()) * SECONDS_PER_WORD))
         return {
             "candidates": [

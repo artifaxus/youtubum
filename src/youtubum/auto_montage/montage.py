@@ -39,6 +39,8 @@ class MontageOptions:
     chapter_pause: float = 0.8
     tail: float = 2.0
     jobs: int = 2
+    # нет кадров совсем → тёмный фон (подбор кадров выключен)
+    background: bool = False
     video: VideoSettings = field(default_factory=VideoSettings)
     audio: AudioSettings = field(default_factory=AudioSettings)
 
@@ -60,6 +62,7 @@ def plan_timeline(project: VideoProject, opts: MontageOptions, probe_fn: Probe =
         height=opts.height,
         chapter_pause=opts.chapter_pause,
         tail=opts.tail,
+        background=opts.background,
     )
 
 

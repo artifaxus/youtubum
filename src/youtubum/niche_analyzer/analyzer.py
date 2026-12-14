@@ -224,23 +224,24 @@ def find_topics(
     ideas: list[Idea] = []
     source: Literal["claude", "suggest"] = "claude"
     if writer is not None:
-        progress("Claude подбирает темы…")
+        who = getattr(writer, "name", "Claude")
+        progress(f"{who} подбирает темы…")
         try:
             ideas = writer.ideas(niche, count, seeds[:40], report.suggestions[:20], exclude)
-        except Exception as exc:  # noqa: BLE001 — любой сбой Claude → запасной путь
-            report.warnings.append(f"Claude не смог предложить темы ({exc}); беру подсказки поиска")
+        except Exception as exc:  # noqa: BLE001 — любой сбой модели → запасной путь
+            report.warnings.append(f"{who} не смог предложить темы ({exc}); беру подсказки поиска")
             ideas = []
     if not ideas:
         source = "suggest"
         ideas = ideas_from_suggestions(report.suggestions, count, exclude + [niche])
         if writer is None:
             report.warnings.append(
-                "Без ANTHROPIC_API_KEY темы взяты из подсказок поиска YouTube как есть"
+                "Без ключа Claude или Gemini темы взяты из подсказок поиска YouTube как есть"
             )
     if not ideas:
         raise NicheError(
-            "Не из чего выбирать: подсказки поиска пусты, а Claude недоступен. "
-            "Проверьте ANTHROPIC_API_KEY или уточните нишу."
+            "Не из чего выбирать: подсказки поиска пусты, а Claude и Gemini недоступны. "
+            "Проверьте ключ ANTHROPIC_API_KEY или GEMINI_API_KEY или уточните нишу."
         )
 
     seen: set[str] = set()

@@ -120,6 +120,10 @@ class JobManager:
         self.jobs: dict[int, Job] = {}
         self._tasks: dict[int, asyncio.Task[None]] = {}
 
+    def set_env(self, updates: dict[str, str]) -> None:
+        """Поменять переменные окружения для следующих запусков (например, /tools)."""
+        self._env = {**(self._env if self._env is not None else os.environ), **updates}
+
     # --- запросы ---------------------------------------------------------------
 
     def active(self) -> list[Job]:

@@ -23,6 +23,10 @@ class KeySpec:
     where: str
     secret: bool = True
     required: bool = False
+    # для каких инструментов ключ нужен: если все они выключены, ключ не спрашивается
+    tools: tuple[str, ...] = ()
+    # с какими включёнными инструментами ключ обязателен
+    required_for: tuple[str, ...] = ()
     # возвращает текст ошибки или None, если значение подходит
     validate: Callable[[str], str | None] | None = None
 
@@ -65,30 +69,37 @@ KEYS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         "ANTHROPIC_API_KEY",
-        "Ключ Claude (сценарий и раскадровка)",
+        "Ключ Claude (сценарий; раскадровка и идеи тем, если нет Gemini)",
         "https://console.anthropic.com/settings/keys → Create Key. Нужен пополненный баланс.",
-        required=True,
         validate=_anthropic,
+        tools=("script", "media", "niche"),
+        required_for=("script",),
     ),
     KeySpec(
         "GEMINI_API_KEY",
-        "Ключ Gemini (озвучка)",
+        "Ключ Gemini (озвучка; без Claude — ещё раскадровка и идеи тем)",
         "https://aistudio.google.com/apikey → Create API key. Без него озвучку "
         "можно присылать готовым файлом.",
+        tools=("voice", "media", "niche"),
     ),
     KeySpec(
-        "PEXELS_API_KEY", "Ключ Pexels (видео и фото)", "https://www.pexels.com/api/ → Get Started."
+        "PEXELS_API_KEY",
+        "Ключ Pexels (видео и фото)",
+        "https://www.pexels.com/api/ → Get Started.",
+        tools=("media",),
     ),
     KeySpec(
         "PIXABAY_API_KEY",
         "Ключ Pixabay (видео и фото)",
         "Войдите на pixabay.com и откройте https://pixabay.com/api/docs/ — ключ на странице.",
+        tools=("media",),
     ),
     KeySpec(
         "YOUTUBE_API_KEY",
         "Ключ YouTube Data API (анализ ниш)",
         "https://console.cloud.google.com → APIs & Services → включите YouTube Data API v3 "
         "→ Credentials → API key.",
+        tools=("niche",),
     ),
 )
 
@@ -99,9 +110,11 @@ def mask(value: str) -> str:
     return f"{value[:6]}…{value[-4:]} ({len(value)} симв.)"
 
 
-def _ask(spec: KeySpec, current: str) -> str | None:
+def _ask(spec: KeySpec, current: str, required: bool | None = None) -> str | None:
     """Спросить значение. None — оставить как есть."""
-    need = "обязательно" if spec.required else "можно пропустить"
+    need = (
+        "обязательно" if (spec.required if required is None else required) else ("можно пропустить")
+    )
     typer.secho(f"\n{spec.title} — {need}", bold=True)
     typer.echo(f"  Где взять: {spec.where}")
     if current:
@@ -129,14 +142,73 @@ def _ask(spec: KeySpec, current: str) -> str | None:
             return value
 
 
+YES = {"y", "yes", "д", "да", "1", "on", "вкл"}
+NO = {"n", "no", "н", "нет", "0", "off", "выкл"}
+
+
+def _yes_no(question: str, default: bool) -> bool:
+    hint = "Д/н" if default else "д/Н"
+    while True:
+        raw = typer.prompt(f"  {question} [{hint}]", default="", show_default=False)
+        answer = raw.strip().lower()
+        if not answer:
+            return default
+        if answer in YES:
+            return True
+        if answer in NO:
+            return False
+        typer.echo("  Ответьте «д» (да) или «н» (нет).")
+
+
+def current_tools(values: dict[str, str]) -> dict[str, bool]:
+    """Флаги инструментов из .env; не заданный — включён."""
+    from youtubum.core.tools import OFF_WORDS, TOOLS
+
+    return {k: values.get(t.env, "").strip().lower() not in OFF_WORDS for k, t in TOOLS.items()}
+
+
+def ask_tools(values: dict[str, str]) -> dict[str, bool]:
+    """Спросить, какие инструменты до монтажа включить."""
+    from youtubum.core.tools import TOOLS
+
+    flags = current_tools(values)
+    typer.secho("\nКакие инструменты включить?", bold=True)
+    typer.echo(
+        "  Выключенный инструмент не требует ключа: вместо него вы делаете этот шаг сами.\n"
+        "  Монтаж работает всегда. Передумать можно потом: `youtubum tools` или /tools в боте."
+    )
+    for key, tool in TOOLS.items():
+        typer.secho(f"\n  {tool.title}", bold=True)
+        typer.echo(f"    Нужно: {tool.needs}")
+        typer.echo(f"    Если выключить: {tool.manual}")
+        flags[key] = _yes_no("Включить?", flags[key])
+    return flags
+
+
 def ask_keys(env_path: Path, only_missing: bool = False) -> dict[str, str]:
+    """Ключи и (если ещё не выбраны или запрошены все) инструменты до монтажа."""
+    from youtubum.core.tools import TOOLS, env_value
+
     current = read_env(env_path)
     updates: dict[str, str] = {}
+    flags = current_tools(current)
+    tools_asked = False
     for spec in KEYS:
+        if spec.tools and not tools_asked:
+            tools_asked = True
+            chosen = all(t.env in current for t in TOOLS.values())
+            if not (only_missing and chosen):
+                flags = ask_tools(current)
+                for key, tool in TOOLS.items():
+                    if current.get(tool.env) != env_value(flags[key]):
+                        updates[tool.env] = env_value(flags[key])
+        if spec.tools and not any(flags[t] for t in spec.tools):
+            continue  # все инструменты этого ключа выключены
         value = current.get(spec.name, "")
         if only_missing and value:
             continue
-        new = _ask(spec, value)
+        required = spec.required or any(flags[t] for t in spec.required_for)
+        new = _ask(spec, value, required)
         if new is not None and new != value:
             updates[spec.name] = new
     return updates

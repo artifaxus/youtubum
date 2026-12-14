@@ -91,6 +91,10 @@ def test_setup_writes_keys_and_creates_dirs(env, tmp_path):
         [
             TOKEN,
             "111, 222",
+            "",
+            "",
+            "",
+            "",  # инструменты — все включены
             "sk-ant-abc",
             "",  # Gemini — пропустить
             "pexels-key",
@@ -115,7 +119,7 @@ def test_setup_only_missing_and_bad_value_retry(env):
     env.parent.mkdir(parents=True)
     env.write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\nANTHROPIC_API_KEY=sk-ant-old\n", encoding="utf-8")
     # спрашивает только пустые: allowed users (сначала с ошибкой → «нет» → заново), потом Gemini…
-    answers = "\n".join(["@friend", "n", "333", "", "", "", ""]) + "\n"
+    answers = "\n".join(["@friend", "n", "333", "", "", "", "", "", "", "", ""]) + "\n"
     res = CliRunner().invoke(app, ["setup", "--only-missing"], input=answers)
     assert res.exit_code == 0, res.output
     assert "Токен Telegram-бота" not in res.output
@@ -163,8 +167,9 @@ def test_check_keys(tmp_path):
     by_title = {c.title: c.status for c in doctor.check_keys(bare)}
     assert by_title["Токен Telegram-бота"] == "fail"
     assert by_title["Кому можно пользоваться ботом"] == "fail"
-    assert by_title["Claude (сценарий и раскадровка)"] == "fail"
+    assert by_title["Claude (сценарий)"] == "fail"
     assert by_title["Gemini (озвучка)"] == "warn"
+    assert by_title["Раскадровка (подбор кадров)"] == "fail"
     assert by_title["Стоки (кадры)"] == "warn"
 
     full = Settings(
@@ -188,7 +193,78 @@ def test_check_keys(tmp_path):
     by_title = {c.title: c.status for c in doctor.check_keys(typo)}
     assert by_title["Токен Telegram-бота"] == "warn"
     assert by_title["Кому можно пользоваться ботом"] == "fail"
-    assert by_title["Claude (сценарий и раскадровка)"] == "warn"
+    assert by_title["Claude (сценарий)"] == "warn"
+
+
+def test_check_keys_without_claude_when_script_off(tmp_path):
+    """Нет денег на Claude: сценарий выключен, раскадровку делает Gemini — ошибок нет."""
+    s = Settings(
+        YOUTUBUM_HOME=str(tmp_path),
+        _env_file=None,
+        TELEGRAM_BOT_TOKEN=TOKEN,
+        TELEGRAM_ALLOWED_USERS="111",
+        GEMINI_API_KEY="g",
+        YOUTUBUM_TOOL_SCRIPT="off",
+    )
+    checks = doctor.check_keys(s)
+    assert not doctor.has_failures(checks), checks
+    by_title = {c.title: c for c in checks}
+    assert "Claude" not in by_title and "Claude (сценарий)" not in by_title
+    assert by_title["Раскадровка (подбор кадров)"].detail.startswith("Gemini")
+    assert "выключены: Сценарий (Claude)" in by_title["Инструменты"].detail
+
+    # всё выключено, ключей нет вообще — тоже можно работать (только монтаж)
+    off = Settings(
+        YOUTUBUM_HOME=str(tmp_path),
+        _env_file=None,
+        TELEGRAM_BOT_TOKEN=TOKEN,
+        TELEGRAM_ALLOWED_USERS="111",
+        YOUTUBUM_TOOL_NICHE="off",
+        YOUTUBUM_TOOL_SCRIPT="off",
+        YOUTUBUM_TOOL_VOICE="off",
+        YOUTUBUM_TOOL_MEDIA="off",
+    )
+    checks = doctor.check_keys(off)
+    assert all(c.status == "ok" for c in checks), checks
+
+
+def test_tools_command_writes_env(env):
+    res = CliRunner().invoke(app, ["tools", "off", "script", "озвучка"])
+    assert res.exit_code == 0, res.output
+    values = read_env(env)
+    assert values["YOUTUBUM_TOOL_SCRIPT"] == "off"
+    assert values["YOUTUBUM_TOOL_VOICE"] == "off"
+    assert "Сценарий (Claude) — выключен" in res.output
+    s = get_settings()
+    assert not s.tool_script and not s.tool_voice and s.tool_media and s.tool_niche
+
+    res = CliRunner().invoke(app, ["tools", "on", "script"])
+    assert res.exit_code == 0 and read_env(env)["YOUTUBUM_TOOL_SCRIPT"] == "on"
+    bad = CliRunner().invoke(app, ["tools", "off", "montage"])
+    assert bad.exit_code == 1 and "монтаж не выключается" in bad.output
+
+
+def test_setup_asks_tools_and_skips_their_keys(env):
+    env.parent.mkdir(parents=True)
+    env.write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\nTELEGRAM_ALLOWED_USERS=111\n", encoding="utf-8")
+    # инструменты: ниши — нет, сценарий — нет, озвучка — да, кадры — да;
+    # ключ Claude теперь не обязателен (пропуск), Gemini, Pexels, Pixabay; YouTube не спросит
+    answers = ["н", "нет", "", "д", "", "gemini-key", "", ""]
+    res = CliRunner().invoke(app, ["setup", "--only-missing"], input="\n".join(answers) + "\n")
+    assert res.exit_code == 0, res.output
+    values = read_env(env)
+    assert values["YOUTUBUM_TOOL_NICHE"] == "off"
+    assert values["YOUTUBUM_TOOL_SCRIPT"] == "off"
+    assert values["YOUTUBUM_TOOL_VOICE"] == "on"
+    assert values["GEMINI_API_KEY"] == "gemini-key"
+    assert "YOUTUBE_API_KEY (Enter" not in res.output
+    assert "Ключ Claude (сценарий; раскадровка и идеи тем, если нет Gemini) — можно пропустить" in (
+        res.output
+    )
+    # второй раз инструменты уже выбраны: --only-missing их не спрашивает
+    again = CliRunner().invoke(app, ["setup", "--only-missing"], input="\n" * 5)
+    assert again.exit_code == 0, again.output
+    assert "Какие инструменты включить?" not in again.output
 
 
 def test_check_home(tmp_path):

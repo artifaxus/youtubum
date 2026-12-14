@@ -12,7 +12,13 @@ from youtubum.core.config import Settings, get_settings
 from youtubum.core.project import ProjectError, VideoProject
 
 from .picker import MediaError, Searcher, edit_scene, fetch_media, set_local_file
-from .scenes import ClaudeScenePlanner, SceneError, load_storyboard, plan_storyboard
+from .scenes import (
+    ClaudeScenePlanner,
+    GeminiScenePlanner,
+    SceneError,
+    load_storyboard,
+    plan_storyboard,
+)
 from .sources import (
     DEFAULT_USER_AGENT,
     PexelsSource,
@@ -53,8 +59,23 @@ def _fail(exc: Exception) -> None:
     raise typer.Exit(1)
 
 
-def make_planner(settings: Settings) -> ClaudeScenePlanner:
-    key = settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else None
+def make_planner(settings: Settings) -> ClaudeScenePlanner | GeminiScenePlanner:
+    """Claude, если есть его ключ, иначе Gemini (см. YOUTUBUM_HELPER_LLM)."""
+    helper = settings.helper
+    if helper == "gemini":
+        assert settings.gemini_api_key
+        return GeminiScenePlanner(
+            settings.gemini_text_model,
+            api_key=settings.gemini_api_key.get_secret_value(),
+            effort=settings.media_effort,
+        )
+    if helper is None:
+        raise SceneError(
+            "Для раскадровки нужен ключ Claude (ANTHROPIC_API_KEY) или Gemini (GEMINI_API_KEY) "
+            "в .env. Или выключите подбор кадров: `youtubum tools off media`"
+        )
+    assert settings.anthropic_api_key
+    key = settings.anthropic_api_key.get_secret_value()
     return ClaudeScenePlanner(settings.llm_model, api_key=key, effort=settings.media_effort)
 
 
@@ -107,7 +128,9 @@ def _plan(project: VideoProject, settings: Settings, only, force) -> None:
         typer.echo("Раскадровка уже есть (--force или --only N, чтобы переделать)")
     u = planner.usage
     if u.calls:
-        typer.echo(f"Claude: {u.calls} запр., {u.input_tokens} вх. / {u.output_tokens} вых. ток.")
+        typer.echo(
+            f"{planner.name}: {u.calls} запр., {u.input_tokens} вх. / {u.output_tokens} вых. ток."
+        )
 
 
 def _fetch(project: VideoProject, settings: Settings, only, force, sources: str | None) -> None:

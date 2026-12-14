@@ -255,7 +255,7 @@ def setup(
         updates = ask_keys(env_path, only_missing=only_missing)
         if updates:
             update_env(env_path, updates)
-            typer.secho(f"\nСохранено ключей: {len(updates)}", fg=typer.colors.GREEN)
+            typer.secho(f"\nСохранено настроек: {len(updates)}", fg=typer.colors.GREEN)
         else:
             typer.echo("\nКлючи не изменились.")
     get_settings.cache_clear()
@@ -264,6 +264,50 @@ def setup(
     typer.echo(f"Папка данных: {settings.home}")
     typer.echo(f"Фоновая музыка: положите инструментальные треки в {settings.music_dir}")
     typer.echo("Проверить всё: youtubum doctor")
+
+
+@app.command("tools")
+def tools(
+    switch: Annotated[
+        str | None, typer.Argument(help="on или off; без него — показать, что включено")
+    ] = None,
+    names: Annotated[
+        list[str] | None,
+        typer.Argument(help="Инструменты: niche, script, voice, media"),
+    ] = None,
+) -> None:
+    """Включить или выключить инструменты до монтажа: `youtubum tools off script`.
+
+    Выключенный инструмент не требует ключа: его шаг вы делаете сами
+    (тема вручную, свой сценарий, своя озвучка, кадры в монтажной программе).
+    """
+    from youtubum.core.envfile import default_env_file
+    from youtubum.core.tools import (
+        OFF_WORDS,
+        ON_WORDS,
+        ToolError,
+        set_tools,
+        status_lines,
+        tool_by_name,
+    )
+
+    if switch is not None:
+        word = switch.strip().lower()
+        if word not in ON_WORDS | OFF_WORDS:
+            _fail(ValueError("первым словом нужно on или off, например: youtubum tools off script"))
+        if not names:
+            _fail(ValueError("какие инструменты? Например: youtubum tools off script voice"))
+        try:
+            keys = [tool_by_name(n).key for n in names or []]
+        except ToolError as exc:
+            _fail(exc)
+            return
+        env_path = default_env_file()
+        set_tools(env_path, {k: word in ON_WORDS for k in keys})
+        typer.echo(f"Записано в {env_path}")
+        get_settings.cache_clear()
+    for line in status_lines(get_settings()):
+        typer.echo(line)
 
 
 @app.command("doctor")

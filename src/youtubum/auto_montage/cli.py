@@ -50,6 +50,7 @@ def make_options(settings: Settings, jobs: int | None = None) -> MontageOptions:
         chapter_pause=settings.montage_chapter_pause,
         tail=settings.montage_tail,
         jobs=jobs or settings.montage_jobs,
+        background=not settings.tool_media,
         video=VideoSettings(
             crf=settings.montage_crf,
             preset=settings.montage_preset,

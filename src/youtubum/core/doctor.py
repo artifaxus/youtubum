@@ -149,71 +149,106 @@ def check_keys(settings: Settings) -> list[Check]:
                 )
             )
 
+    from youtubum.core.tools import TOOLS
+
+    on = {k: settings.tool_enabled(k) for k in TOOLS}
+    enabled = [t.title for k, t in TOOLS.items() if on[k]]
+    disabled = [t.title for k, t in TOOLS.items() if not on[k]]
+    detail = "включены: " + (", ".join(enabled) or "ничего") + "; монтаж всегда"
+    if disabled:
+        detail += "; выключены: " + ", ".join(disabled)
+    checks.append(Check("ok", "Инструменты", detail))
+
+    claude_title = "Claude (сценарий)" if on["script"] else "Claude"
     claude = _secret(settings.anthropic_api_key)
     if not claude:
-        checks.append(
-            Check(
-                "fail",
-                "Claude (сценарий и раскадровка)",
-                "не задан ANTHROPIC_API_KEY",
-                "Ключ: https://console.anthropic.com/settings/keys. " + setup_hint,
+        if on["script"]:
+            checks.append(
+                Check(
+                    "fail",
+                    claude_title,
+                    "не задан ANTHROPIC_API_KEY",
+                    "Ключ: https://console.anthropic.com/settings/keys. "
+                    + setup_hint
+                    + ". Или выключите генерацию сценария и присылайте свой: "
+                    "`youtubum tools off script`",
+                )
             )
-        )
     elif not claude.startswith("sk-ant-"):
         checks.append(
             Check(
                 "warn",
-                "Claude (сценарий и раскадровка)",
+                claude_title,
                 "ключ не начинается с sk-ant-",
                 "Проверьте, что скопирован ключ Anthropic API целиком",
             )
         )
     else:
-        checks.append(Check("ok", "Claude (сценарий и раскадровка)", "ключ задан"))
+        checks.append(Check("ok", claude_title, "ключ задан"))
 
     if _secret(settings.gemini_api_key):
-        checks.append(Check("ok", "Gemini (озвучка)", "ключ задан"))
-    else:
+        checks.append(Check("ok", "Gemini", "ключ задан"))
+    elif on["voice"]:
         checks.append(
             Check(
                 "warn",
                 "Gemini (озвучка)",
                 "нет GEMINI_API_KEY — озвучку придётся присылать готовым файлом",
-                "Ключ: https://aistudio.google.com/apikey",
+                "Ключ: https://aistudio.google.com/apikey. "
+                "Или выключите озвучку: `youtubum tools off voice`",
             )
         )
 
-    stocks = [
-        name
-        for name, key in (
-            ("Pexels", settings.pexels_api_key),
-            ("Pixabay", settings.pixabay_api_key),
-        )
-        if _secret(key)
-    ]
-    if stocks:
-        checks.append(Check("ok", "Стоки (кадры)", " и ".join(stocks) + " + Wikimedia Commons"))
-    else:
-        checks.append(
-            Check(
-                "warn",
-                "Стоки (кадры)",
-                "нет ключей Pexels и Pixabay — кадры только из Wikimedia Commons",
-                "Ключи: https://www.pexels.com/api/ и https://pixabay.com/api/docs/",
+    if on["media"]:
+        helper = settings.helper
+        if helper is None:
+            checks.append(
+                Check(
+                    "fail",
+                    "Раскадровка (подбор кадров)",
+                    "нет ключа ни Claude, ни Gemini",
+                    "Впишите GEMINI_API_KEY или ANTHROPIC_API_KEY. Или выключите подбор кадров "
+                    "(ролик соберётся на тёмном фоне): `youtubum tools off media`",
+                )
             )
-        )
+        else:
+            model = settings.llm_model if helper == "claude" else settings.gemini_text_model
+            checks.append(
+                Check("ok", "Раскадровка (подбор кадров)", f"{helper.title()}, модель {model}")
+            )
+        stocks = [
+            name
+            for name, key in (
+                ("Pexels", settings.pexels_api_key),
+                ("Pixabay", settings.pixabay_api_key),
+            )
+            if _secret(key)
+        ]
+        if stocks:
+            checks.append(Check("ok", "Стоки (кадры)", " и ".join(stocks) + " + Wikimedia Commons"))
+        else:
+            checks.append(
+                Check(
+                    "warn",
+                    "Стоки (кадры)",
+                    "нет ключей Pexels и Pixabay — кадры только из Wikimedia Commons",
+                    "Ключи: https://www.pexels.com/api/ и https://pixabay.com/api/docs/",
+                )
+            )
 
-    if _secret(settings.youtube_api_key):
-        checks.append(Check("ok", "YouTube Data API (анализ ниш)", "ключ задан"))
-    else:
-        checks.append(
-            Check(
-                "warn",
-                "YouTube Data API (анализ ниш)",
-                "нет YOUTUBE_API_KEY — темы придётся задавать вручную",
-                "Ключ: https://console.cloud.google.com/apis/library/youtube.googleapis.com",
+    if on["niche"]:
+        if _secret(settings.youtube_api_key):
+            checks.append(Check("ok", "YouTube Data API (анализ ниш)", "ключ задан"))
+        else:
+            checks.append(
+                Check(
+                    "warn",
+                    "YouTube Data API (анализ ниш)",
+                    "нет YOUTUBE_API_KEY — темы придётся задавать вручную",
+                    "Ключ: https://console.cloud.google.com/apis/library/youtube.googleapis.com. "
+                    "Или выключите анализ ниш: `youtubum tools off niche`",
+                )
             )
-        )
     return checks
 
 
@@ -364,12 +399,17 @@ def online_checks(settings: Settings) -> list[Check]:
         checks.append(_anthropic_check(claude, settings.llm_model))
 
     gemini = _secret(settings.gemini_api_key)
-    if gemini:
+    gemini_models = []
+    if gemini and settings.tool_voice:
+        gemini_models.append(("Gemini, озвучка (по сети)", settings.tts_model))
+    if gemini and settings.helper == "gemini" and (settings.tool_media or settings.tool_niche):
+        gemini_models.append(("Gemini, раскадровка (по сети)", settings.gemini_text_model))
+    for title, model in gemini_models:
         checks.append(
             _http_check(
-                "Gemini (по сети)",
-                lambda: httpx.get(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{settings.tts_model}",
+                title,
+                lambda model=model: httpx.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}",
                     headers={"x-goog-api-key": gemini},
                     timeout=timeout,
                 ),

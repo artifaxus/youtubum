@@ -212,6 +212,8 @@ def scene_prompt(
 class ClaudeScenePlanner:
     """Раскадровка через Claude со структурированным ответом."""
 
+    name = "Claude"
+
     def __init__(self, model: str, api_key: str | None = None, effort: str = "medium"):
         import anthropic
 
@@ -246,6 +248,28 @@ class ClaudeScenePlanner:
         if parsed is None or not parsed.scenes:
             raise SceneError("Claude не вернул ни одной сцены")
         return parsed
+
+
+class GeminiScenePlanner:
+    """Раскадровка через Gemini — когда ключа Claude нет (YOUTUBUM_HELPER_LLM)."""
+
+    name = "Gemini"
+
+    def __init__(self, model: str, api_key: str | None = None, effort: str = "medium"):
+        from youtubum.core.gemini_text import GeminiJSON
+        from youtubum.script_generator.llm import Usage
+
+        self.model = model
+        self.usage = Usage()
+        self._llm = GeminiJSON(model, api_key=api_key, effort=effort)
+
+    def plan(self, prompt: str) -> SceneDrafts:
+        result = self._llm.parse(prompt, SceneDrafts, SceneError)
+        u, llm = self.usage, self._llm
+        u.calls, u.input_tokens, u.output_tokens = llm.calls, llm.input_tokens, llm.output_tokens
+        if not result.scenes:
+            raise SceneError("Gemini не вернул ни одной сцены")
+        return result
 
 
 # --- этап -----------------------------------------------------------------------
