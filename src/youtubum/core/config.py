@@ -60,6 +60,17 @@ class Settings(BaseSettings):
     # сколько кадров рендерить параллельно
     montage_jobs: int = Field(default=2, alias="YOUTUBUM_MONTAGE_JOBS")
 
+    # niche-analyzer: регион и язык выдачи YouTube, сколько тем проверять за раз
+    niche_region: str = Field(default="RU", alias="YOUTUBUM_NICHE_REGION")
+    niche_language: str = Field(default="ru", alias="YOUTUBUM_NICHE_LANGUAGE")
+    niche_topics: int = Field(default=8, alias="YOUTUBUM_NICHE_TOPICS")
+    # Глубина размышлений Claude при подборе тем
+    niche_effort: str = Field(default="medium", alias="YOUTUBUM_NICHE_EFFORT")
+    # Дневная квота ключа YouTube (бесплатно 10 000 единиц; поиск стоит 100)
+    niche_daily_quota: int = Field(default=10_000, alias="YOUTUBUM_NICHE_DAILY_QUOTA")
+    # Брать подсказки поиска YouTube (неофициальный бесплатный адрес Google)
+    niche_suggest: bool = Field(default=True, alias="YOUTUBUM_NICHE_SUGGEST")
+
     anthropic_api_key: SecretStr | None = Field(default=None, alias="ANTHROPIC_API_KEY")
     gemini_api_key: SecretStr | None = Field(default=None, alias="GEMINI_API_KEY")
     pexels_api_key: SecretStr | None = Field(default=None, alias="PEXELS_API_KEY")
@@ -87,6 +98,10 @@ class Settings(BaseSettings):
     @property
     def projects_dir(self) -> Path:
         return self.home / "projects"
+
+    @property
+    def niche_dir(self) -> Path:
+        return self.home / "niche"
 
     @property
     def music_dir(self) -> Path:

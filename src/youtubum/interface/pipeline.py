@@ -129,6 +129,9 @@ def project_card(project: VideoProject) -> str:
     lines = [f"🎬 {m.title}"]
     if m.topic != m.title:
         lines.append(f"Тема: {m.topic}")
+    if m.notes.get("topic_source") == "niche":
+        score = m.notes.get("niche_score")
+        lines.append("Тема из анализа ниш" + (f", балл {score}/100" if score else ""))
     plan = m.plan_prompt_id or "не выбран"
     length = f", {m.target_minutes} мин" if m.target_minutes else ""
     if m.notes.get("script_source") == "imported":

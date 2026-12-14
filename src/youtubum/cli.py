@@ -22,6 +22,7 @@ from youtubum.core.prompts import (
     PromptRegistry,
 )
 from youtubum.media_picker.cli import app as media_app
+from youtubum.niche_analyzer.cli import app as niche_app
 from youtubum.script_generator.cli import app as script_app
 from youtubum.voiceover.cli import app as voice_app
 
@@ -30,6 +31,7 @@ project_app = typer.Typer(help="Папки видео (project.json).", no_args_
 prompts_app = typer.Typer(help="Реестр промптов плана и главы.", no_args_is_help=True)
 app.add_typer(project_app, name="project")
 app.add_typer(prompts_app, name="prompts")
+app.add_typer(niche_app, name="niche")
 app.add_typer(script_app, name="script")
 app.add_typer(voice_app, name="voice")
 app.add_typer(media_app, name="media")
