@@ -11,6 +11,7 @@ from typing import Annotated
 
 import typer
 
+from youtubum.auto_montage.cli import app as montage_app
 from youtubum.core.config import get_settings
 from youtubum.core.importers import read_prompt_file
 from youtubum.core.project import ProjectError, VideoProject
@@ -32,6 +33,7 @@ app.add_typer(prompts_app, name="prompts")
 app.add_typer(script_app, name="script")
 app.add_typer(voice_app, name="voice")
 app.add_typer(media_app, name="media")
+app.add_typer(montage_app, name="montage")
 
 
 def _registry() -> PromptRegistry:
