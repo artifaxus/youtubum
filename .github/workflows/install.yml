@@ -39,7 +39,8 @@ jobs:
       - name: Установка (Windows)
         if: runner.os == 'Windows'
         shell: cmd
-        run: install-windows.bat -Yes -Prompts "%RUNNER_TEMP%\prompts"
+        # первый «сервер» FFmpeg заведомо недоступен: установщик должен перейти на следующий
+        run: install-windows.bat -Yes -Prompts "%RUNNER_TEMP%\prompts" -FfmpegUrl https://ffmpeg.invalid/ffmpeg.zip
 
       - name: Повторная установка не ломает ничего
         if: runner.os == 'Linux'
@@ -58,13 +59,30 @@ jobs:
           grep -F '[ OK ] Python' doctor.txt
           grep -F '[ OK ] Промпты: планов: 1' doctor.txt
           grep -F '[ OK ] Токен Telegram-бота' doctor.txt
-          if command -v ffmpeg >/dev/null; then
-            grep -F '[ OK ] FFmpeg' doctor.txt
-            test "$code" = 0
-          else
-            echo "FFmpeg на этой машине не поставился (нет winget) — doctor должен это сказать"
-            grep -F '[ XX ] FFmpeg' doctor.txt
-          fi
+          # FFmpeg ставится на всех трёх системах (в Windows и macOS — готовой сборкой,
+          # даже если его нет в PATH этого шага: YouTubum находит свою папку сам)
+          grep -F '[ OK ] FFmpeg' doctor.txt
+          test "$code" = 0
+
+      - name: FFmpeg, распакованный вручную в C:\ffmpeg, находится без скачивания (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ours = Join-Path $env:LOCALAPPDATA "YouTubum\ffmpeg"
+          if (-not (Test-Path "$ours\bin\ffmpeg.exe")) { Write-Host "FFmpeg на раннере уже был — проверку пропускаю"; exit 0 }
+          New-Item -ItemType Directory -Force C:\ffmpeg | Out-Null
+          Copy-Item "$ours\bin" C:\ffmpeg\bin -Recurse
+          Remove-Item $ours -Recurse -Force
+          # убрать свою папку из PATH пользователя, как будто её никогда не было
+          $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+          $raw = $k.GetValue("Path", "", "DoNotExpandEnvironmentNames")
+          $k.SetValue("Path", (($raw -split ';') | Where-Object { $_ -and $_ -notlike '*YouTubum\ffmpeg*' }) -join ';', "ExpandString")
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\install.ps1 -Yes -NoShortcuts 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch [regex]::Escape("скачивать не нужно: C:\ffmpeg\bin")) { throw "не нашёл FFmpeg в C:\ffmpeg\bin" }
+          if (Test-Path $ours) { throw "скачал FFmpeg заново" }
+          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          if ($userPath -notlike "*C:\ffmpeg\bin*") { throw "C:\ffmpeg\bin не дописан в PATH пользователя" }
 
       - name: Ярлыки (Windows)
         if: runner.os == 'Windows'

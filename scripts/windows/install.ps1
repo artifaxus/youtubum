@@ -1,19 +1,26 @@
 ﻿# Установка YouTubum в Windows. Запускается из install-windows.bat двойным щелчком.
 #
-# Ставит Python 3.12+ и FFmpeg (через winget), создаёт окружение .venv и ставит туда
+# Ставит Python 3.12+ (через winget, иначе прямо с python.org) и FFmpeg (находит уже
+# установленный, например в C:\ffmpeg\bin; иначе качает с gyan.dev, а если тот медленный
+# или недоступен — с зеркала на GitHub), создаёт окружение .venv и ставит туда
 # YouTubum, по шагам спрашивает ключи и пишет их в .env, создаёт папки данных и ярлыки
 # «YouTubum — бот» и «YouTubum — папка» на рабочем столе. Повторный запуск безопасен.
 #
 # Параметры: -Yes (ничего не спрашивать), -NoSystem (не ставить Python и FFmpeg),
-#            -NoShortcuts (без ярлыков), -Prompts <папка> (загрузить промпты).
+#            -NoShortcuts (без ярлыков), -Prompts <папка> (загрузить промпты),
+#            -FfmpegZip <архив> (поставить FFmpeg из уже скачанного zip),
+#            -FfmpegUrl <адрес> (свой сервер для FFmpeg, пробуется первым).
 param(
     [switch]$Yes,
     [switch]$NoSystem,
     [switch]$NoShortcuts,
-    [string]$Prompts = ""
+    [string]$Prompts = "",
+    [string]$FfmpegZip = "",
+    [string[]]$FfmpegUrl = @()
 )
 
 . (Join-Path $PSScriptRoot "common.ps1")
+. (Join-Path $PSScriptRoot "download.ps1")
 Set-Location $Root
 $Interactive = (Test-Interactive) -and -not $Yes
 try { $Host.UI.RawUI.WindowTitle = "Установка YouTubum" } catch {}
@@ -88,6 +95,11 @@ if (-not $Python -and -not $NoSystem) {
     Warn "Подходящий Python не найден — ставлю Python 3.13."
     Install-WithWinget "Python.Python.3.13" "Python 3.13" @("--scope", "user")
     $Python = Find-Python
+    if (-not $Python) {
+        Warn "Через winget не вышло — ставлю Python $PythonFallbackVersion напрямую с python.org."
+        Install-PythonDirect
+        $Python = Find-Python
+    }
 }
 if (-not $Python) {
     Stop-Install ("нужен Python 3.12 или новее. Скачайте его с https://www.python.org/downloads/windows/ " +
@@ -97,17 +109,23 @@ Ok "$(& $Python --version) — $Python"
 
 # --- FFmpeg ------------------------------------------------------------------------------
 Step "FFmpeg (монтаж)"
-if ((Get-Command ffmpeg -ErrorAction SilentlyContinue) -and (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
-    Ok "уже установлен: $((Get-Command ffmpeg).Source)"
+$FfmpegDir = Find-FfmpegDir
+if ($FfmpegDir) {
+    # Нашёлся, но не в PATH (например, распакован вручную в C:\ffmpeg) — дописываем
+    if (-not (Get-Command ffprobe.exe -CommandType Application -ErrorAction SilentlyContinue)) { Add-UserPath $FfmpegDir }
+    Ok "уже установлен, скачивать не нужно: $FfmpegDir"
 } elseif ($NoSystem) {
     Warn "FFmpeg не найден, пропускаю (-NoSystem). Без него не будет монтажа."
 } else {
-    Install-WithWinget "Gyan.FFmpeg" "FFmpeg"
-    if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
-        Ok "установлен: $((Get-Command ffmpeg).Source)"
+    $FfmpegDir = Install-Ffmpeg $FfmpegZip $FfmpegUrl
+    if ($FfmpegDir) {
+        Ok "установлен: $FfmpegDir"
     } else {
-        Warn "FFmpeg не найден. Если winget только что его поставил — просто перезапустите установку."
-        Warn "Иначе скачайте сборку с https://www.gyan.dev/ffmpeg/builds/ и добавьте папку bin в PATH."
+        Warn "FFmpeg поставить не удалось. Можно вручную, это 2 минуты:"
+        Warn "  1) скачайте https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+        Warn "  2) распакуйте так, чтобы получилось C:\ffmpeg\bin\ffmpeg.exe"
+        Warn "  3) запустите install-windows.bat снова — он найдёт FFmpeg сам."
+        Warn "Или просто оставьте скачанный zip в папке «Загрузки» и запустите установку снова."
     }
 }
 

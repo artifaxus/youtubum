@@ -69,7 +69,10 @@ def check_ffmpeg(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> Check:
     missing = [tool for tool in ("ffmpeg", "ffprobe") if not which(tool)]
-    hint = "Запустите установку заново или поставьте FFmpeg: https://ffmpeg.org/download.html"
+    hint = (
+        "Запустите установку заново — она найдёт или скачает FFmpeg. Вручную: распакуйте сборку "
+        "в C:\\ffmpeg (Windows) или укажите папку с ffmpeg в YOUTUBUM_FFMPEG_DIR в .env"
+    )
     if missing:
         return Check("fail", "FFmpeg", f"не найден {' и '.join(missing)}", hint)
     try:

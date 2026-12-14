@@ -14,6 +14,7 @@ import typer
 
 from youtubum.auto_montage.cli import app as montage_app
 from youtubum.core.config import get_settings
+from youtubum.core.ffmpeg_path import ensure_ffmpeg_on_path
 from youtubum.core.importers import read_prompt_file
 from youtubum.core.project import ProjectError, VideoProject, mark_user_topic
 from youtubum.core.prompts import (
@@ -37,6 +38,16 @@ app.add_typer(script_app, name="script")
 app.add_typer(voice_app, name="voice")
 app.add_typer(media_app, name="media")
 app.add_typer(montage_app, name="montage")
+
+
+@app.callback()
+def _startup() -> None:
+    # FFmpeg мог встать в папку, которой ещё нет в PATH этого окна (или лежит в C:\ffmpeg)
+    try:
+        configured = get_settings().ffmpeg_dir
+    except Exception:  # noqa: BLE001 — кривой .env разберёт doctor, здесь он не мешает
+        configured = None
+    ensure_ffmpeg_on_path(configured)
 
 
 def _registry() -> PromptRegistry:

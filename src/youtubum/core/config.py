@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # сколько кадров рендерить параллельно
     montage_jobs: int = Field(default=2, alias="YOUTUBUM_MONTAGE_JOBS")
 
+    # Папка с ffmpeg и ffprobe, если они не в PATH и не в обычных местах (C:\ffmpeg\bin и т. п.)
+    ffmpeg_dir: Path | None = Field(default=None, alias="YOUTUBUM_FFMPEG_DIR")
+
     # niche-analyzer: регион и язык выдачи YouTube, сколько тем проверять за раз
     niche_region: str = Field(default="RU", alias="YOUTUBUM_NICHE_REGION")
     niche_language: str = Field(default="ru", alias="YOUTUBUM_NICHE_LANGUAGE")
