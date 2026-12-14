@@ -1,4 +1,5 @@
-"""Общий CLI: `youtubum project ...`, `youtubum prompts ...` и `youtubum bot`.
+"""Общий CLI: `youtubum project ...`, `youtubum prompts ...`, `youtubum bot`,
+`youtubum setup` и `youtubum doctor`.
 
 Модули по мере появления добавляют сюда свои группы команд
 (`youtubum script ...`, `youtubum media ...` и т. д.).
@@ -188,6 +189,24 @@ def prompts_remove(
     typer.echo(f"Удалён {kind} {prompt_id}")
 
 
+@prompts_app.command("import")
+def prompts_import(
+    folder: Annotated[
+        Path, typer.Argument(help="Папка с prompts.toml или chapter-*/plan-* файлами")
+    ],
+) -> None:
+    """Загрузить или обновить все промпты из папки (см. prompts.toml в README)."""
+    from youtubum.core.prompt_bundle import import_bundle
+
+    try:
+        report = import_bundle(_registry(), folder)
+    except (PromptError, ValueError, OSError) as exc:
+        _fail(exc)
+    for line in report:
+        typer.echo(f"  {line}")
+    typer.echo(f"Загружено промптов: {len(report)}")
+
+
 @prompts_app.command("render-plan")
 def prompts_render_plan(plan_id: str, topic: str) -> None:
     """Показать промпт плана с подставленной темой (для проверки)."""
@@ -197,18 +216,100 @@ def prompts_render_plan(plan_id: str, topic: str) -> None:
         _fail(exc)
 
 
+# --- setup / doctor -------------------------------------------------------
+
+
+@app.command("setup")
+def setup(
+    no_input: Annotated[
+        bool, typer.Option("--no-input", help="Ничего не спрашивать: только .env и папки")
+    ] = False,
+    only_missing: Annotated[
+        bool, typer.Option("--only-missing", help="Спросить только незаполненные ключи")
+    ] = False,
+) -> None:
+    """Первая настройка: создать .env, по шагам вписать ключи, создать папки данных."""
+    from youtubum.core.envfile import default_env_file, ensure_env_file, update_env
+    from youtubum.core.wizard import ask_keys, make_dirs
+
+    env_path = default_env_file()
+    if ensure_env_file(env_path):
+        typer.echo(f"Создан файл настроек: {env_path}")
+    else:
+        typer.echo(f"Файл настроек: {env_path}")
+    if not no_input:
+        typer.echo(
+            "Ключи хранятся только в этом файле на вашем компьютере. Никому их не пересылайте."
+        )
+        updates = ask_keys(env_path, only_missing=only_missing)
+        if updates:
+            update_env(env_path, updates)
+            typer.secho(f"\nСохранено ключей: {len(updates)}", fg=typer.colors.GREEN)
+        else:
+            typer.echo("\nКлючи не изменились.")
+    get_settings.cache_clear()
+    settings = get_settings()
+    make_dirs(settings.home)
+    typer.echo(f"Папка данных: {settings.home}")
+    typer.echo(f"Фоновая музыка: положите инструментальные треки в {settings.music_dir}")
+    typer.echo("Проверить всё: youtubum doctor")
+
+
+@app.command("doctor")
+def doctor(
+    online: Annotated[
+        bool, typer.Option("--online", help="Проверить ключи запросами к сервисам")
+    ] = False,
+) -> None:
+    """Проверить, всё ли готово: Python, FFmpeg, ключи, папки. Код выхода 1 — есть ошибки."""
+    from youtubum.core.doctor import MARKS, console_safe, run_checks
+
+    colors = {"ok": typer.colors.GREEN, "warn": typer.colors.YELLOW, "fail": typer.colors.RED}
+    checks = run_checks(get_settings(), online=online)
+    for c in checks:
+        line = f"{MARKS[c.status]} {c.title}" + (f": {c.detail}" if c.detail else "")
+        typer.secho(console_safe(line), fg=colors[c.status])
+        if c.hint and c.status != "ok":
+            typer.echo(console_safe(f"       → {c.hint}"))
+    fails = sum(c.status == "fail" for c in checks)
+    warns = sum(c.status == "warn" for c in checks)
+    if fails:
+        typer.secho(f"\nНужно исправить: {fails}. Предупреждений: {warns}.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    if warns:
+        typer.secho(f"\nМожно работать. Предупреждений: {warns}.", fg=typer.colors.YELLOW)
+    else:
+        typer.secho("\nВсё готово.", fg=typer.colors.GREEN)
+
+
 # --- bot -------------------------------------------------------------------
 
 
 @app.command("bot")
 def bot() -> None:
     """Запустить Telegram-бота (работает, пока открыто это окно; Ctrl+C — остановить)."""
+    from telegram.error import InvalidToken, NetworkError
+
     from youtubum.interface.bot import run_bot
     from youtubum.interface.state import AccessError
 
     settings = get_settings()
     try:
         run_bot(settings)
+    except InvalidToken:
+        _fail(
+            ValueError(
+                "Telegram не принял токен бота. Скопируйте его заново из @BotFather "
+                "и запустите `youtubum setup`"
+            )
+        )
+    except NetworkError as exc:
+        _fail(
+            ValueError(
+                f"нет связи с Telegram ({exc}). Проверьте интернет; если api.telegram.org "
+                "недоступен, укажите прокси в TELEGRAM_PROXY в .env"
+            )
+        )
     except (AccessError, ValueError) as exc:
         _fail(exc)
 
