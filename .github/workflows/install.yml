@@ -1,0 +1,93 @@
+name: Install
+# Проверка установщиков на чистых машинах Windows, macOS и Linux
+on:
+  pull_request:
+    paths:
+      - install.sh
+      - start-bot.sh
+      - start-bot.command
+      - install-windows.bat
+      - start-bot-windows.bat
+      - "scripts/**"
+      - pyproject.toml
+      - "src/youtubum/core/**"
+      - .github/workflows/install.yml
+  workflow_dispatch:
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Пример папки промптов
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/prompts"
+          printf 'Пиши главу.\n' > "$RUNNER_TEMP/prompts/chapter-main.md"
+          printf 'План. Тема (название ролика): «»\n' > "$RUNNER_TEMP/prompts/plan-20.md"
+
+      - name: Установка (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: bash install.sh --yes --prompts "$RUNNER_TEMP/prompts"
+
+      - name: Установка (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: install-windows.bat -Yes -Prompts "%RUNNER_TEMP%\prompts"
+
+      - name: Повторная установка не ломает ничего
+        if: runner.os == 'Linux'
+        run: bash install.sh --yes --no-system
+
+      - name: youtubum doctor
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then PY=.venv/Scripts/python.exe; else PY=.venv/bin/python; fi
+          printf 'TELEGRAM_BOT_TOKEN=1234567890:AAH%s\nTELEGRAM_ALLOWED_USERS=1\nANTHROPIC_API_KEY=sk-ant-x\n' \
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >> .env
+          set +e
+          PYTHONUTF8=1 "$PY" -m youtubum.cli doctor | tee doctor.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          grep -F '[ OK ] Python' doctor.txt
+          grep -F '[ OK ] Промпты: планов: 1' doctor.txt
+          grep -F '[ OK ] Токен Telegram-бота' doctor.txt
+          if command -v ffmpeg >/dev/null; then
+            grep -F '[ OK ] FFmpeg' doctor.txt
+            test "$code" = 0
+          else
+            echo "FFmpeg на этой машине не поставился (нет winget) — doctor должен это сказать"
+            grep -F '[ XX ] FFmpeg' doctor.txt
+          fi
+
+      - name: Ярлыки (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $desktop = [Environment]::GetFolderPath("Desktop")
+          if (-not (Test-Path (Join-Path $desktop "YouTubum — бот.lnk"))) { throw "нет ярлыка бота" }
+          if (-not (Test-Path (Join-Path $desktop "YouTubum — папка.lnk"))) { throw "нет ярлыка папки" }
+
+      - name: Запуск бота (с ненастоящим токеном — должен дойти до запуска и выйти)
+        if: runner.os == 'Linux'
+        run: |
+          set +e
+          timeout 120 bash start-bot.sh < /dev/null 2>&1 | tee bot.txt
+          set -e
+          grep -F 'Запускаю бота' bot.txt
+          grep -F 'Бот остановлен' bot.txt
+
+      - name: Запуск бота (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\start-bot.ps1 2>&1 | Out-String
+          Write-Host $out
+          # без FFmpeg (на машине без winget) скрипт честно останавливается на проверке
+          if ($out -notmatch "Запускаю бота" -and $out -notmatch "FFmpeg: не найден") { throw "бот не запустился" }

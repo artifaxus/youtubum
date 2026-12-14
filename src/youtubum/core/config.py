@@ -8,6 +8,8 @@ from pathlib import Path
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from youtubum.core.envfile import env_files
+
 DEFAULT_LLM_MODEL = "claude-sonnet-5-5"
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_TTS_VOICE = "Iapetus"
@@ -75,10 +77,13 @@ class Settings(BaseSettings):
     # Сколько задач бота (сценарий, рендер…) выполнять одновременно; остальные ждут в очереди
     bot_max_jobs: int = Field(default=1, alias="YOUTUBUM_BOT_MAX_JOBS")
 
-    @field_validator("home")
+    @field_validator("home", mode="before")
     @classmethod
-    def _expand(cls, v: Path) -> Path:
-        return v.expanduser()
+    def _expand(cls, v: object) -> Path:
+        # пустое YOUTUBUM_HOME= в .env — значит «по умолчанию», а не текущая папка
+        if v is None or not str(v).strip():
+            v = "~/.youtubum"
+        return Path(str(v).strip()).expanduser()
 
     @property
     def prompts_dir(self) -> Path:
@@ -95,4 +100,5 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    # .env репозитория и .env текущей папки (см. envfile.env_files)
+    return Settings(_env_file=env_files())  # type: ignore[call-arg]
