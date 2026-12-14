@@ -418,3 +418,98 @@ def test_gemini_schema_is_inlined():
     assert "$ref" not in text and "$defs" not in text
     wiki = schema["properties"]["scenes"]["items"]["properties"]["wiki_query"]
     assert wiki["type"] == ["string", "null"]
+
+
+# --- доступ и свои тексты ----------------------------------------------------------
+
+
+def test_access_mode():
+    from youtubum.interface.state import access_mode
+
+    assert access_mode(frozenset({1}), False) == "list"
+    assert access_mode(frozenset({1}), True) == "list"  # оба замка: нужен и список
+    assert access_mode(frozenset(), True) == "botfather"
+    assert access_mode(frozenset(), False) == "none"
+
+
+def test_bot_gate_botfather_access(tmp_path):
+    from youtubum.interface.bot import YouTubumBot
+
+    def make(**kw):
+        s = Settings(YOUTUBUM_HOME=str(tmp_path), _env_file=None, TELEGRAM_BOT_TOKEN="1:x", **kw)
+        return YouTubumBot(s, cwd=tmp_path)
+
+    assert make(TELEGRAM_BOTFATHER_ACCESS="true")._allowed(999)
+    assert not make()._allowed(999)
+    both = make(TELEGRAM_BOTFATHER_ACCESS="true", TELEGRAM_ALLOWED_USERS="5")
+    assert both._allowed(5) and not both._allowed(999)
+
+
+def test_bot_texts_file(tmp_path):
+    import os
+
+    from youtubum.interface.texts import DEFAULTS, BotTexts, ensure_file, fill, load_overrides
+
+    path = tmp_path / "bot_texts.toml"
+    added = ensure_file(path)
+    assert set(added) == set(DEFAULTS)
+    assert load_overrides(path) == {}  # не правили — своих текстов нет
+    t = BotTexts(path)
+    assert t("your_id", id=7) == "Ваш Telegram id: 7"
+    assert t("help") == DEFAULTS["help"]
+
+    text = path.read_text(encoding="utf-8")
+    old = "your_id = '''\nВаш Telegram id: {id}'''"
+    assert old in text
+    text = text.replace(old, "your_id = '''\nТвой номер — {id} {опечатка}\n'''")
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, ns=(1, 2))  # другое время изменения — файл перечитается
+    assert t("your_id", id=7) == "Твой номер — 7 {опечатка}"
+    assert load_overrides(path) == {"your_id": "Твой номер — {id} {опечатка}"}
+
+    # ошибка в файле: бот продолжает с прежними текстами
+    path.write_text("your_id = '''\nсломано", encoding="utf-8")
+    os.utime(path, ns=(3, 4))
+    assert t("your_id", id=7) == "Твой номер — 7 {опечатка}"
+    assert t.error
+
+    # удалённый текст при `ensure_file` возвращается, исправленные не трогаются
+    path.write_text("help = '''\nМоя помощь'''\n", encoding="utf-8")
+    added = ensure_file(path)
+    assert "help" not in added and "your_id" in added
+    assert load_overrides(path) == {"help": "Моя помощь"}
+    assert fill("{a}-{b}", {"a": 1}) == "1-{b}"
+
+
+def test_bot_uses_custom_texts(setup, tmp_path):
+    from youtubum.interface.bot import YouTubumBot, commands_menu
+
+    project, _ = setup
+    home = project.root.parent.parent
+    (home / "bot_texts.toml").write_text(
+        "button_script = '''\nНаписать текст'''\nmenu_new = '''\nСоздать'''\n", encoding="utf-8"
+    )
+    settings = Settings(
+        YOUTUBUM_HOME=str(home), _env_file=None, TELEGRAM_BOT_TOKEN="1:x",
+        TELEGRAM_ALLOWED_USERS="42",
+    )  # fmt: skip
+    bot = YouTubumBot(settings, cwd=tmp_path)
+    labels = [b.text for row in bot._card_keyboard(project).inline_keyboard for b in row]
+    assert "Написать текст" in labels
+    assert {c.command: c.description for c in commands_menu(bot.t)}["new"] == "Создать"
+    # бот дописал в файл остальные тексты — правки владельца на месте
+    assert "Написать текст" in (home / "bot_texts.toml").read_text(encoding="utf-8")
+    assert "help = '''" in (home / "bot_texts.toml").read_text(encoding="utf-8")
+
+
+def test_bot_texts_saved_by_notepad(tmp_path):
+    """Блокнот: BOM и CRLF — неизменённые тексты не становятся «своими»."""
+    from youtubum.interface.texts import ensure_file, load_overrides
+
+    path = tmp_path / "bot_texts.toml"
+    ensure_file(path)
+    text = path.read_text(encoding="utf-8").replace("\n", "\r\n")
+    text = text.replace("'''\r\nВаш Telegram id: {id}'''", "'''\r\nId: {id}'''")
+    path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    assert load_overrides(path) == {"your_id": "Id: {id}"}
+    assert ensure_file(path) == []

@@ -2,8 +2,10 @@
 
 Бот работает на том же компьютере, где лежат папки видео, музыка и FFmpeg,
 и сам опрашивает Telegram (long polling): ни сервер, ни webhook не нужны.
-Пользоваться им могут только Telegram id из `TELEGRAM_ALLOWED_USERS`;
-остальным бот отвечает их id и больше ничего не делает.
+Кто может им пользоваться, решает Telegram (BotFather → Bot Settings → Access →
+Restrict bot usage, если TELEGRAM_BOTFATHER_ACCESS=true) и/или список id в
+`TELEGRAM_ALLOWED_USERS`; остальным бот отвечает их id и больше ничего не делает.
+Тексты сообщений можно поменять в bot_texts.toml в папке данных (см. texts.py).
 
 Каждый этап (сценарий, озвучка, кадры, монтаж) запускается как команда CLI в
 фоне (см. jobs.py); бот раз в несколько секунд обновляет сообщение о ходе
@@ -90,7 +92,8 @@ from .pipeline import (
     result_files,
     script_bundle,
 )
-from .state import BotState, parse_allowed_users
+from .state import BotState, access_mode, parse_allowed_users
+from .texts import COMMAND_MENU, FILE_NAME, BotTexts, TextsError, ensure_file
 
 log = logging.getLogger("youtubum.bot")
 
@@ -114,60 +117,9 @@ MIME_EXT = {
     "audio/flac": ".flac",
 }  # у Telegram предел 4096 символов на сообщение
 
-HELP = """YouTubum — делаю ролики по шагам.
 
-Начать:
-/niche Ниша — подобрать тему по данным YouTube, например /niche космос
-/new Название ролика — новый ролик (спрошу промпт плана)
-/projects — выбрать ролик из готовых
-/project — карточка текущего ролика и кнопки этапов
-
-Этапы для текущего ролика:
-/all — всё сразу: сценарий → озвучка → кадры → монтаж
-/script — план и главы
-/voice — озвучка глав (Gemini TTS)
-/media — раскадровка и кадры со стоков
-/montage — собрать MP4 и файлы для ручного монтажа
-/export — только файлы для ручного монтажа
-
-Готовое вместо генерации:
-• тема — /topic Новая тема (вместо анализа ниш)
-• сценарий — пришлите файл .md, .txt, .docx или /paste, текст, /done.
-  Части — по строкам «Часть 1», «Глава 2» или # в Markdown
-• озвучка — аудиофайл (mp3, wav, m4a, ogg, opus, flac); в подписи номер части,
-  например «3», или «весь» — для всего ролика
-• кадр одной сцены — фото или видео с подписью «3.7» (часть.сцена); номера: /scenes
-
-/tools — включить или выключить инструменты (без ключа Claude — выключите сценарий)
-/text — прислать сценарий одним файлом
-/jobs — что сейчас выполняется
-/cancel — остановить задачу текущего ролика
-/id — ваш Telegram id"""
-
-NICHE_OFF = (
-    "Анализ ниш выключен. Задайте тему сами: /new Название или /topic Тема.\nВключить снова: /tools"
-)
-
-COMMANDS = [
-    BotCommand("niche", "Подобрать тему (анализ ниш)"),
-    BotCommand("new", "Новый ролик"),
-    BotCommand("projects", "Выбрать ролик"),
-    BotCommand("project", "Текущий ролик и этапы"),
-    BotCommand("all", "Всё сразу"),
-    BotCommand("script", "Сценарий"),
-    BotCommand("voice", "Озвучка"),
-    BotCommand("media", "Кадры"),
-    BotCommand("montage", "Монтаж"),
-    BotCommand("export", "Файлы для ручного монтажа"),
-    BotCommand("text", "Сценарий одним файлом"),
-    BotCommand("topic", "Задать тему вручную"),
-    BotCommand("paste", "Вставить свой сценарий текстом"),
-    BotCommand("scenes", "Сцены и их номера"),
-    BotCommand("tools", "Включить или выключить инструменты"),
-    BotCommand("jobs", "Что выполняется"),
-    BotCommand("cancel", "Остановить задачу"),
-    BotCommand("help", "Помощь"),
-]
+def commands_menu(t: BotTexts) -> list[BotCommand]:
+    return [BotCommand(name, t(f"menu_{name}")) for name in COMMAND_MENU]
 
 
 def project_key(project_id: str) -> str:
@@ -183,6 +135,13 @@ class YouTubumBot:
     def __init__(self, settings: Settings, *, cwd: Path | None = None):
         self.settings = settings
         self.allowed = parse_allowed_users(settings.telegram_allowed_users)
+        self.botfather_access = settings.telegram_botfather_access
+        texts_path = settings.home / FILE_NAME
+        try:
+            ensure_file(texts_path)  # файл со всеми текстами — чтобы было что править
+        except (TextsError, OSError) as exc:
+            log.warning("Файл текстов бота: %s", exc)
+        self.t = BotTexts(texts_path)
         self.state = BotState(settings.home / "bot_state.json")
         self.local_api = bool(settings.telegram_api_url)
         self.download_limit = LOCAL_LIMIT if self.local_api else CLOUD_DOWNLOAD_LIMIT
@@ -257,15 +216,28 @@ class YouTubumBot:
 
     async def _post_init(self, app: Application) -> None:
         with contextlib.suppress(TelegramError):
-            await app.bot.set_my_commands(COMMANDS)
+            await app.bot.set_my_commands(commands_menu(self.t))
         self._ticker = asyncio.create_task(self._tick())
         me = await app.bot.get_me()
-        log.info("Бот @%s запущен. Разрешённые id: %s", me.username, sorted(self.allowed) or "—")
-        if not self.allowed:
+        log.info("Бот @%s запущен", me.username)
+        mode = access_mode(self.allowed, self.botfather_access)
+        if mode == "botfather":
             log.warning(
-                "TELEGRAM_ALLOWED_USERS пуст: бот никого не пустит. Напишите ему — "
-                "он ответит вашим id, впишите его в .env и перезапустите бота"
+                "Доступ к боту ограничивает только Telegram (BotFather → Bot Settings → Access → "
+                "Restrict bot usage). Проверить, что ограничение включено, бот не может: если его "
+                "выключить, бот будет отвечать ЛЮБОМУ. Для второго замка впишите id в "
+                "TELEGRAM_ALLOWED_USERS"
             )
+        elif mode == "list":
+            extra = " (и ограничение в BotFather)" if self.botfather_access else ""
+            log.info("Разрешённые id%s: %s", extra, sorted(self.allowed))
+        else:
+            log.warning(
+                "Не задано, кому можно пользоваться ботом: он никого не пустит. Включите "
+                "ограничение в BotFather и TELEGRAM_BOTFATHER_ACCESS=true или впишите id в "
+                "TELEGRAM_ALLOWED_USERS (`youtubum setup`), потом перезапустите бота"
+            )
+        log.info("Тексты сообщений бота: %s", self.t.path)
 
     async def _post_shutdown(self, app: Application) -> None:
         if self._ticker:
@@ -279,30 +251,34 @@ class YouTubumBot:
 
     async def _gate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
-        if user and user.id in self.allowed:
+        if user and self._allowed(user.id):
             return
         who = f"{user.id} (@{user.username})" if user else "неизвестно"
         log.warning("Нет доступа: %s", who)
         if update.callback_query:
             with contextlib.suppress(TelegramError):
-                await update.callback_query.answer("Нет доступа")
+                await update.callback_query.answer(self.t("no_access_alert"))
         elif (
             update.effective_message
             and user
             and update.effective_chat
             and update.effective_chat.type == "private"
         ):
-            await update.effective_message.reply_text(
-                f"Нет доступа. Ваш Telegram id: {user.id}\n"
-                "Попросите владельца бота добавить его в TELEGRAM_ALLOWED_USERS."
-            )
+            await update.effective_message.reply_text(self.t("no_access", id=user.id))
         raise ApplicationHandlerStop
+
+    def _allowed(self, user_id: int) -> bool:
+        mode = access_mode(self.allowed, self.botfather_access)
+        if mode == "list":
+            return user_id in self.allowed
+        # пускает всех, кого пропустил Telegram: ограничение включено в BotFather
+        return mode == "botfather"
 
     async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.error("Ошибка при обработке сообщения", exc_info=context.error)
         if isinstance(update, Update) and update.effective_message:
             with contextlib.suppress(TelegramError):
-                await update.effective_message.reply_text(f"Что-то пошло не так: {context.error}")
+                await update.effective_message.reply_text(self.t("error", error=context.error))
 
     # --- папки видео -----------------------------------------------------------
 
@@ -333,7 +309,7 @@ class YouTubumBot:
 
     def _card_keyboard(self, project: VideoProject) -> InlineKeyboardMarkup:
         key = project_key(project.manifest.id)
-        btn = {a: InlineKeyboardButton(ACTIONS[a].button, callback_data=f"run:{a}:{key}")
+        btn = {a: InlineKeyboardButton(self.t(f"button_{a}"), callback_data=f"run:{a}:{key}")
                for a in ACTIONS}  # fmt: skip
         # кнопки выключенных инструментов не показываем
         stages = [btn[a] for a in ("script", "voice", "media") if self.settings.tool_enabled(a)]
@@ -341,12 +317,15 @@ class YouTubumBot:
         rows = [[btn["all"]]]
         rows += [stages[i : i + 2] for i in range(0, len(stages), 2)]
         rows += [
-            [btn["export"], InlineKeyboardButton("📄 Текст", callback_data=f"text:{key}")],
-            [InlineKeyboardButton("🔄 Обновить", callback_data=f"card:{key}")],
+            [
+                btn["export"],
+                InlineKeyboardButton(self.t("button_text"), callback_data=f"text:{key}"),
+            ],
+            [InlineKeyboardButton(self.t("button_refresh"), callback_data=f"card:{key}")],
         ]
         job = self.jobs.for_project(project.manifest.id)
         if job:
-            rows.insert(0, [InlineKeyboardButton(f"⏹ Остановить «{job.title}»",
+            rows.insert(0, [InlineKeyboardButton(self.t("button_stop_job", job=job.title),
                                                  callback_data=f"stop:{job.id}")])  # fmt: skip
         return InlineKeyboardMarkup(rows)
 
@@ -354,7 +333,7 @@ class YouTubumBot:
         text = project_card(project)
         job = self.jobs.for_project(project.manifest.id)
         if job:
-            text += f"\n\n🔄 Идёт: {job.title} ({minutes(job.elapsed)})"
+            text += "\n\n" + self.t("card_job", job=job.title, time=minutes(job.elapsed))
         return text
 
     async def _send_card(self, message: Message, project: VideoProject) -> None:
@@ -365,25 +344,23 @@ class YouTubumBot:
     async def _need_project(self, update: Update) -> VideoProject | None:
         project = self._current(update.effective_user.id)
         if project is None:
-            await update.effective_message.reply_text(
-                "Ролик не выбран. Создайте новый: /new Название — или выберите: /projects"
-            )
+            await update.effective_message.reply_text(self.t("no_project"))
         return project
 
     # --- команды ----------------------------------------------------------------
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.effective_message.reply_text(HELP)
+        await update.effective_message.reply_text(self.t("help"))
 
     async def cmd_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.effective_message.reply_text(f"Ваш Telegram id: {update.effective_user.id}")
+        await update.effective_message.reply_text(self.t("your_id", id=update.effective_user.id))
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.pop("niche_pick", None)
         title = " ".join(context.args or []).strip()
         if not title:
             context.user_data["await"] = "new_title"
-            await update.effective_message.reply_text("Как называется ролик? Напишите название.")
+            await update.effective_message.reply_text(self.t("ask_title"))
             return
         await self._ask_plan(update.effective_message, context, title)
 
@@ -395,18 +372,22 @@ class YouTubumBot:
         context.user_data["new_title"] = title
         rows = []
         for p in plans:
-            label = f"{p.title} ({p.target_minutes} мин)" if p.target_minutes else p.title
+            label = (
+                self.t("plan_button", title=p.title, minutes=p.target_minutes)
+                if p.target_minutes
+                else p.title
+            )
             rows.append([InlineKeyboardButton(label, callback_data=f"new:{p.id}")])
-        rows.append([InlineKeyboardButton("📄 Свой готовый сценарий", callback_data="new:+")])
-        rows.append([InlineKeyboardButton("Отмена", callback_data="new:-")])
+        rows.append([InlineKeyboardButton(self.t("button_own_script"), callback_data="new:+")])
+        rows.append([InlineKeyboardButton(self.t("button_cancel"), callback_data="new:-")])
         if not script_on:
-            question = "генерация сценария выключена (/tools)."
+            question = self.t("ask_plan_script_off")
         elif plans:
-            question = "по какому промпту плана писать сценарий?"
+            question = self.t("ask_plan_question")
         else:
-            question = "промптов плана нет."
+            question = self.t("ask_plan_no_prompts")
         await message.reply_text(
-            f"«{title}»: {question}\nИли загрузите свой готовый сценарий.",
+            self.t("ask_plan", title=title, question=question),
             reply_markup=InlineKeyboardMarkup(rows),
         )
 
@@ -416,7 +397,7 @@ class YouTubumBot:
         title = context.user_data.pop("new_title", None)
         niche_pick = context.user_data.pop("niche_pick", None)
         if not title:
-            await message.edit_text("Название потерялось — начните заново: /new Название")
+            await message.edit_text(self.t("title_lost"))
             return
         s = self.settings
         fields: dict[str, object] = {
@@ -426,7 +407,7 @@ class YouTubumBot:
         }
         try:
             if plan_id == "+":
-                how = "свой сценарий"
+                how = self.t("created_own_script")
             else:
                 plan = PromptRegistry(s.prompts_dir).get_plan(plan_id)
                 how = plan.title
@@ -439,18 +420,14 @@ class YouTubumBot:
             if not self._apply_niche_pick(project, niche_pick):
                 mark_user_topic(project)
         except (PromptError, ProjectError, OSError) as exc:
-            await message.edit_text(f"Не получилось создать ролик: {exc}")
+            await message.edit_text(self.t("create_failed", error=exc))
             return
         self.state.set_current(user_id, project.manifest.id)
-        await message.edit_text(f"Создан ролик «{title}» ({how}).")
+        await message.edit_text(self.t("created", title=title, how=how))
         if plan_id == "+":
-            hint = (
-                "Пришлите сценарий файлом (.md, .txt, .docx) или текстом: /paste, "
-                "потом сообщения с текстом, потом /done. Части делятся по заголовкам "
-                "«Часть 1», «Глава 2» или # в Markdown."
-            )
+            hint = self.t("created_hint_own_script")
         else:
-            hint = "Дальше — «Всё сразу» или по одному этапу."
+            hint = self.t("created_hint")
         await message.reply_text(
             _cut(self._card_text(project) + "\n\n" + hint),
             reply_markup=self._card_keyboard(project),
@@ -459,7 +436,7 @@ class YouTubumBot:
     async def cmd_projects(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         projects = self._projects()[:15]
         if not projects:
-            await update.effective_message.reply_text("Роликов пока нет. Создайте: /new Название")
+            await update.effective_message.reply_text(self.t("no_projects"))
             return
         current = self.state.current(update.effective_user.id)
         rows = []
@@ -470,7 +447,7 @@ class YouTubumBot:
             key = project_key(p.manifest.id)
             rows.append([InlineKeyboardButton(label, callback_data=f"sel:{key}")])
         await update.effective_message.reply_text(
-            "Выберите ролик:", reply_markup=InlineKeyboardMarkup(rows)
+            self.t("choose_project"), reply_markup=InlineKeyboardMarkup(rows)
         )
 
     async def cmd_project(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -487,29 +464,31 @@ class YouTubumBot:
         bundle = script_bundle(project)
         bot = self.app.bot
         if bundle is None:
-            await bot.send_message(chat_id, "Сценария ещё нет: /script")
+            await bot.send_message(chat_id, self.t("no_script_yet"))
             return
         data = io.BytesIO(bundle.encode("utf-8"))
         await bot.send_document(
             chat_id,
             document=data,
             filename=f"{project.manifest.id}-сценарий.md",
-            caption=_cut(f"Сценарий «{project.manifest.title}»", 1000),
+            caption=_cut(self.t("script_caption", title=project.manifest.title), 1000),
         )
 
     async def cmd_jobs(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         active = sorted(self.jobs.active(), key=lambda j: j.id)
         if not active:
-            await update.effective_message.reply_text("Сейчас ничего не выполняется.")
+            await update.effective_message.reply_text(self.t("jobs_none"))
             return
         lines, rows = [], []
         for job in active:
             if job.state == JobState.RUNNING:
-                where = f"идёт {minutes(job.elapsed)}"
+                where = self.t("jobs_running", time=minutes(job.elapsed))
             else:
-                where = f"в очереди, впереди {self.jobs.queue_position(job)}"
-            lines.append(f"№{job.id} {job.title} — {job.project_id}: {where}")
-            rows.append([InlineKeyboardButton(f"⏹ Остановить №{job.id}",
+                where = self.t("jobs_waiting", ahead=self.jobs.queue_position(job))
+            lines.append(
+                self.t("jobs_line", n=job.id, job=job.title, project=job.project_id, where=where)
+            )
+            rows.append([InlineKeyboardButton(self.t("button_stop_n", n=job.id),
                                               callback_data=f"stop:{job.id}")])  # fmt: skip
         await update.effective_message.reply_text(
             "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows)
@@ -520,14 +499,14 @@ class YouTubumBot:
         context.user_data.pop("pending_audio", None)
         context.user_data.pop("pending_script", None)
         if context.user_data.pop("paste", None) is not None:
-            await update.effective_message.reply_text("Вставка сценария отменена.")
+            await update.effective_message.reply_text(self.t("paste_cancelled"))
             return
         project = self._current(update.effective_user.id)
         job = self.jobs.for_project(project.manifest.id) if project else None
         if job and self.jobs.cancel(job):
-            await update.effective_message.reply_text(f"Останавливаю «{job.title}»…")
+            await update.effective_message.reply_text(self.t("stopping_job", job=job.title))
         else:
-            await update.effective_message.reply_text("Для текущего ролика ничего не выполняется.")
+            await update.effective_message.reply_text(self.t("nothing_running"))
 
     def _action_command(self, action: str):
         async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -544,30 +523,31 @@ class YouTubumBot:
     async def _start_job(
         self, message: Message, user_id: int, project: VideoProject, action: str
     ) -> None:
-        a = ACTIONS[action]
+        title = self.t(f"action_{action}")
         off = disabled_message(action, self.settings)
         if off:
             await message.reply_text(off)
             return
         missing = missing_requirements(action, self.settings, project)
         if missing:
-            await message.reply_text(
-                f"Не могу запустить «{a.title}»: не хватает\n• "
-                + "\n• ".join(missing)
-                + "\n\nПосле правки .env перезапустите бота. Инструменты: /tools"
-            )
+            await message.reply_text(self.t("cant_start", job=title, missing="\n• ".join(missing)))
             return
         job = Job(
             project_id=project.manifest.id,
             project_root=project.root,
             action=action,
-            title=a.title,
+            title=title,
             steps=build_steps(action, project.root, self.settings),
             chat_id=message.chat_id,
             user_id=user_id,
         )
         status = await message.reply_text(
-            f"🕓 {a.title} — «{project.manifest.title}»: {describe(action, self.settings)}."
+            self.t(
+                "job_started",
+                job=title,
+                title=project.manifest.title,
+                what=describe(action, self.settings),
+            )
         )
         try:
             self.jobs.submit(job)
@@ -577,7 +557,7 @@ class YouTubumBot:
         self._status_msgs[job.id] = status
         ahead = self.jobs.queue_position(job)
         if ahead:
-            self._status_text[job.id] = f"{status.text}\nВ очереди, впереди задач: {ahead}"
+            self._status_text[job.id] = status.text + "\n" + self.t("job_queue", ahead=ahead)
         else:
             self._status_text[job.id] = status.text
         if not job.active or job.state == JobState.RUNNING:
@@ -586,17 +566,21 @@ class YouTubumBot:
             await status.edit_text(
                 self._status_text[job.id],
                 reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("⏹ Остановить", callback_data=f"stop:{job.id}")]]
+                    [[InlineKeyboardButton(self.t("button_stop"), callback_data=f"stop:{job.id}")]]
                 ),
             )
 
     def _progress_text(self, job: Job) -> str:
         if job.state == JobState.QUEUED:
-            return f"🕓 {job.title} — {job.project_id}: в очереди"
+            return self.t("job_queued", job=job.title, project=job.project_id)
         step = job.step
         n = len(job.steps)
-        where = f"шаг {job.step_index + 1}/{n}: {step.title}" if step and n > 1 else ""
-        head = f"🔄 {job.title} — {job.project_id}"
+        where = (
+            self.t("job_step", step=job.step_index + 1, steps=n, name=step.title)
+            if step and n > 1
+            else ""
+        )
+        head = self.t("job_progress", job=job.title, project=job.project_id)
         head += f"\n{where}, {minutes(job.elapsed)}" if where else f"\n{minutes(job.elapsed)}"
         tail = "\n".join(_cut(line, 300) for line in job.tail(8))
         return _cut(f"{head}\n\n{tail}" if tail else head)
@@ -608,7 +592,7 @@ class YouTubumBot:
         markup = None
         if not final:
             markup = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("⏹ Остановить", callback_data=f"stop:{job.id}")]]
+                [[InlineKeyboardButton(self.t("button_stop"), callback_data=f"stop:{job.id}")]]
             )
         try:
             await msg.edit_text(text, reply_markup=markup)
@@ -634,11 +618,11 @@ class YouTubumBot:
         took = minutes(job.elapsed)
         tail = "\n".join(_cut(line, 300) for line in job.tail(10))
         if job.state == JobState.DONE:
-            head = f"✅ {job.title} — готово за {took}"
+            head = self.t("job_done", job=job.title, time=took)
         elif job.state == JobState.CANCELLED:
-            head = f"⏹ {job.title} — остановлено"
+            head = self.t("job_stopped", job=job.title)
         else:
-            head = f"❌ {job.title} — ошибка"
+            head = self.t("job_failed", job=job.title)
         await self._edit_status(job, _cut(f"{head}\n\n{tail}" if tail else head), final=True)
         self._status_msgs.pop(job.id, None)
         self._status_text.pop(job.id, None)
@@ -649,13 +633,13 @@ class YouTubumBot:
         except (ProjectError, ValueError):
             await bot.send_message(job.chat_id, head)
             return
-        lines = [f"{head}: «{project.manifest.title}»"]
+        lines = [self.t("job_result", head=head, title=project.manifest.title)]
         if job.state == JobState.FAILED and job.error:
             lines.append(f"\n{job.error}")
         if job.state == JobState.CANCELLED and job.action in ("montage", "export", "all"):
-            lines.append("Готовые кадры сохранены: следующий запуск продолжит с места остановки.")
+            lines.append(self.t("job_stopped_kept"))
         for s in job.skipped:
-            lines.append(f"Пропущено — {s}")
+            lines.append(self.t("job_skipped", reason=s))
         lines.append("")
         lines.append(self._card_text(project))
         await bot.send_message(
@@ -674,8 +658,13 @@ class YouTubumBot:
         if size > self.upload_limit:
             await bot.send_message(
                 chat_id,
-                f"{caption}: {human_size(size)} — больше, чем бот может отправить "
-                f"({human_size(self.upload_limit)}). Файл на компьютере:\n{path}",
+                self.t(
+                    "file_too_big_to_send",
+                    caption=caption,
+                    size=human_size(size),
+                    limit=human_size(self.upload_limit),
+                    path=path,
+                ),
             )
             return
         try:
@@ -689,7 +678,9 @@ class YouTubumBot:
                     await bot.send_document(chat_id, document=fh, caption=caption,
                                             filename=path.name)  # fmt: skip
         except TelegramError as exc:
-            await bot.send_message(chat_id, f"{caption}: не удалось отправить ({exc}).\n{path}")
+            await bot.send_message(
+                chat_id, self.t("file_send_failed", caption=caption, error=exc, path=path)
+            )
 
     # --- кнопки -----------------------------------------------------------------
 
@@ -705,7 +696,7 @@ class YouTubumBot:
             if rest == "-":
                 context.user_data.pop("new_title", None)
                 context.user_data.pop("niche_pick", None)
-                await msg.edit_text("Отменено.")
+                await msg.edit_text(self.t("cancelled"))
             else:
                 await self._create_project(msg, context, user_id, rest)
             return
@@ -721,9 +712,9 @@ class YouTubumBot:
         if kind == "stop":
             job = self.jobs.jobs.get(int(rest)) if rest.isdigit() else None
             if job and self.jobs.cancel(job):
-                await q.answer("Останавливаю…")
+                await q.answer(self.t("stopping"))
             else:
-                await q.answer("Задача уже завершена")
+                await q.answer(self.t("already_finished"))
             return
 
         if kind == "scr":
@@ -739,7 +730,7 @@ class YouTubumBot:
         if kind in ("sel", "card", "text"):
             project = self._by_key(rest)
             if project is None:
-                await q.answer("Ролик не найден", show_alert=True)
+                await q.answer(self.t("project_not_found"), show_alert=True)
                 return
             await q.answer()
             self.state.set_current(user_id, project.manifest.id)
@@ -758,9 +749,9 @@ class YouTubumBot:
             action, _, key = rest.partition(":")
             project = self._by_key(key)
             if project is None or action not in ACTIONS:
-                await q.answer("Ролик не найден", show_alert=True)
+                await q.answer(self.t("project_not_found"), show_alert=True)
                 return
-            await q.answer(ACTIONS[action].title)
+            await q.answer(self.t(f"action_{action}"))
             self.state.set_current(user_id, project.manifest.id)
             await self._start_job(msg, user_id, project, action)
             return
@@ -776,7 +767,7 @@ class YouTubumBot:
             paste.append(text)
             words = sum(len(t.split()) for t in paste)
             await update.effective_message.reply_text(
-                f"Принято {len(paste)} сообщ., {words} слов. Ещё текст — или /done."
+                self.t("paste_progress", messages=len(paste), words=words)
             )
             return
         waiting = context.user_data.pop("await", None)
@@ -789,9 +780,7 @@ class YouTubumBot:
         if waiting == "niche":
             await self._run_niche(update.effective_message, update.effective_user.id, text)
             return
-        await update.effective_message.reply_text(
-            "Не понял. Новый ролик: /new Название. Все команды: /help"
-        )
+        await update.effective_message.reply_text(self.t("not_understood"))
 
     # --- своя озвучка -------------------------------------------------------------
 
@@ -820,10 +809,11 @@ class YouTubumBot:
             name = f"audio-{m.message_id}{ext}"
         if ext not in AUDIO_EXTENSIONS:
             await m.reply_text(
-                "Не знаю, что делать с этим файлом. Подходят:\n"
-                f"• сценарий: {', '.join(sorted(SCRIPT_EXTENSIONS))}\n"
-                f"• озвучка: {', '.join(sorted(AUDIO_EXTENSIONS))}\n"
-                "• кадр для сцены: фото или видео с подписью «часть.сцена», например 3.7"
+                self.t(
+                    "unknown_file",
+                    script_types=", ".join(sorted(SCRIPT_EXTENSIONS)),
+                    audio_types=", ".join(sorted(AUDIO_EXTENSIONS)),
+                )
             )
             return
         project = await self._need_project(update)
@@ -832,12 +822,9 @@ class YouTubumBot:
         size = media.file_size or 0
         if size > self.download_limit:
             await m.reply_text(
-                f"Файл {human_size(size)}, а бот может скачать не больше "
-                f"{human_size(self.download_limit)} (ограничение Telegram).\n"
-                "Варианты: сжать (например, в .opus или .m4a 64–96 кбит/с — час речи займёт "
-                "≈30–40 МБ, поэтому длинный ролик лучше присылать по частям), загрузить на "
-                "компьютере командой `youtubum voice import`, или поднять свой сервер Bot API "
-                "(TELEGRAM_API_URL) — тогда лимит 2 ГБ."
+                self.t(
+                    "audio_too_big", size=human_size(size), limit=human_size(self.download_limit)
+                )
             )
             return
         context.user_data["pending_audio"] = {
@@ -848,21 +835,25 @@ class YouTubumBot:
         target = parse_chapter_caption(m.caption)
         chapters = project.manifest.chapters
         if target is not None and (target == 0 or any(c.index == target for c in chapters)):
-            note = await m.reply_text("Загружаю…")
+            note = await m.reply_text(self.t("uploading"))
             await self._import_pending(note, context, update.effective_user.id, str(target))
             return
-        rows = [[InlineKeyboardButton("🎧 На весь ролик", callback_data="imp:0")]]
+        rows = [[InlineKeyboardButton(self.t("button_whole_video"), callback_data="imp:0")]]
         row: list[InlineKeyboardButton] = []
         for c in chapters:
-            row.append(InlineKeyboardButton(f"Часть {c.index}", callback_data=f"imp:{c.index}"))
+            row.append(
+                InlineKeyboardButton(
+                    self.t("button_part", n=c.index), callback_data=f"imp:{c.index}"
+                )
+            )
             if len(row) == 4:
                 rows.append(row)
                 row = []
         if row:
             rows.append(row)
-        rows.append([InlineKeyboardButton("Отмена", callback_data="imp:-")])
+        rows.append([InlineKeyboardButton(self.t("button_cancel"), callback_data="imp:-")])
         await m.reply_text(
-            f"Куда поставить «{name}» в ролике «{project.manifest.title}»?",
+            self.t("audio_where", name=name, title=project.manifest.title),
             reply_markup=InlineKeyboardMarkup(rows),
         )
 
@@ -871,17 +862,16 @@ class YouTubumBot:
     ) -> None:
         pending = context.user_data.pop("pending_audio", None)
         if choice == "-" or not pending:
-            lost = "Файл потерялся — пришлите его снова."
-            await msg.edit_text("Отменено." if choice == "-" else lost)
+            await msg.edit_text(self.t("cancelled" if choice == "-" else "audio_lost"))
             return
         try:
             project = VideoProject.load(self.settings.projects_dir / pending["project"])
         except (ProjectError, ValueError) as exc:
-            await msg.edit_text(f"Ролик не найден: {exc}")
+            await msg.edit_text(self.t("project_load_failed", error=exc))
             return
         busy = self.jobs.for_project(project.manifest.id)
         if busy:
-            await msg.edit_text(f"Сейчас идёт «{busy.title}» — пришлите файл, когда закончится.")
+            await msg.edit_text(self.t("audio_busy", job=busy.title))
             return
         chapter = int(choice) or None
         incoming = project.root / "audio" / ".incoming"
@@ -889,18 +879,18 @@ class YouTubumBot:
         safe = Path(pending["name"]).name or "audio"
         dest = incoming / safe
         try:
-            await msg.edit_text("Скачиваю файл…")
+            await msg.edit_text(self.t("downloading"))
             tg_file = await self.app.bot.get_file(pending["file_id"])
             await tg_file.download_to_drive(dest)
             duration = await asyncio.to_thread(import_voiceover, project, dest, chapter)
         except (TelegramError, VoiceError, ProjectError, OSError) as exc:
-            await msg.edit_text(f"Не получилось загрузить озвучку: {exc}")
+            await msg.edit_text(self.t("audio_failed", error=exc))
             return
         finally:
             shutil.rmtree(incoming, ignore_errors=True)
-        what = f"части {chapter}" if chapter else "всего ролика"
+        what = self.t("audio_loaded_part", n=chapter) if chapter else self.t("audio_loaded_whole")
         project = VideoProject.load(project.root)
-        await msg.edit_text(f"🎙 Загружена озвучка {what}: {minutes(duration)}.")
+        await msg.edit_text(self.t("audio_loaded", what=what, time=minutes(duration)))
         await self._send_card(msg, project)
 
     # --- своя тема ------------------------------------------------------------------
@@ -914,62 +904,53 @@ class YouTubumBot:
             await self._set_topic(update, topic)
             return
         context.user_data["await"] = "topic"
-        await update.effective_message.reply_text(
-            f"Сейчас тема: «{project.manifest.topic}».\nНапишите новую тему одним сообщением."
-        )
+        await update.effective_message.reply_text(self.t("topic_ask", topic=project.manifest.topic))
 
     async def _set_topic(self, update: Update, topic: str) -> None:
         project = await self._need_project(update)
         if project is None:
             return
         if self.jobs.for_project(project.manifest.id):
-            await update.effective_message.reply_text("Дождитесь окончания задачи этого ролика.")
+            await update.effective_message.reply_text(self.t("wait_job"))
             return
         project.manifest.topic = topic.strip()
         mark_user_topic(project)
         note = ""
         imported = project.manifest.notes.get("script_source") == "imported"
         if project.manifest.plan_file and not imported:
-            note = "\nПлан уже написан по старой теме — он не меняется сам."
-        await update.effective_message.reply_text(f"Тема: «{project.manifest.topic}».{note}")
+            note = "\n" + self.t("plan_old_topic")
+        await update.effective_message.reply_text(
+            self.t("topic_set", topic=project.manifest.topic) + note
+        )
 
     # --- анализ ниш ----------------------------------------------------------------
 
     async def cmd_niche(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.settings.tool_enabled("niche"):
-            await update.effective_message.reply_text(NICHE_OFF)
+            await update.effective_message.reply_text(self.t("niche_off"))
             return
         niche = " ".join(context.args or []).strip()
         if niche:
             await self._run_niche(update.effective_message, update.effective_user.id, niche)
             return
         context.user_data["await"] = "niche"
-        await update.effective_message.reply_text(
-            "В какой нише искать темы? Напишите одним сообщением, например: "
-            "«космос», «история России», «загадки природы»."
-        )
+        await update.effective_message.reply_text(self.t("niche_ask"))
 
     async def _run_niche(self, message: Message, user_id: int, niche: str) -> None:
         from youtubum.niche_analyzer.cli import run_find
 
         if not self.settings.tool_enabled("niche"):
-            await message.reply_text(NICHE_OFF)
+            await message.reply_text(self.t("niche_off"))
             return
         if not self.settings.youtube_api_key:
-            await message.reply_text(
-                "Для анализа ниш нужен YOUTUBE_API_KEY в .env (ключ YouTube Data API v3 из "
-                "Google Cloud Console). После правки .env перезапустите бота.\n"
-                "Тему можно задать и вручную: /new Название или /topic."
-            )
+            await message.reply_text(self.t("niche_no_key"))
             return
         if user_id in self._niche_busy:
-            await message.reply_text("Уже ищу темы — дождитесь результата.")
+            await message.reply_text(self.t("niche_busy"))
             return
         self._niche_busy.add(user_id)
         status = await message.reply_text(
-            f"🔎 Ищу темы в нише «{niche}»: популярные ролики, "
-            f"{_ideas_by(self.settings)}"
-            "проверка каждой темы на YouTube. Обычно 1–2 минуты."
+            self.t("niche_start", niche=niche, ideas=_ideas_by(self.settings))
         )
         last: list[str] = []
         loop = asyncio.get_running_loop()
@@ -986,16 +967,18 @@ class YouTubumBot:
                 if last and last[-1] != shown and not task.done():
                     shown = last[-1]
                     with contextlib.suppress(TelegramError):
-                        await status.edit_text(f"🔎 Ниша «{niche}»\n{shown}")
+                        await status.edit_text(
+                            self.t("niche_progress", niche=niche, progress=shown)
+                        )
             report = task.result()
         except (NicheError, YouTubeError, OSError) as exc:
             with contextlib.suppress(TelegramError):
-                await status.edit_text(f"Не получилось подобрать темы: {exc}")
+                await status.edit_text(self.t("niche_failed", error=exc))
             return
         finally:
             self._niche_busy.discard(user_id)
         await status.edit_text(
-            _cut(report_summary(report) + "\n\nНажмите тему — покажу подробности."),
+            _cut(report_summary(report) + "\n\n" + self.t("niche_pick")),
             reply_markup=niche_keyboard(report),
         )
 
@@ -1028,7 +1011,7 @@ class YouTubumBot:
         key, _, num = rest.partition(":")
         report = self._report_by_key(key)
         if report is None or not num.isdigit() or not 1 <= int(num) <= len(report.candidates):
-            await q.answer("Отчёт не найден — запустите /niche заново", show_alert=True)
+            await q.answer(self.t("niche_report_lost"), show_alert=True)
             return
         n = int(num)
         cand = report.get(n)
@@ -1036,12 +1019,12 @@ class YouTubumBot:
 
         if kind == "nt":
             current = self._current(user_id)
-            rows = [[InlineKeyboardButton("🆕 Новый ролик с этой темой",
+            rows = [[InlineKeyboardButton(self.t("button_niche_new"),
                                           callback_data=f"nn:{key}:{n}")]]  # fmt: skip
             if current and not current.manifest.plan_file:
-                label = _cut(f"📌 Тема для «{current.manifest.title}»", 60)
+                label = _cut(self.t("button_niche_set", title=current.manifest.title), 60)
                 rows.append([InlineKeyboardButton(label, callback_data=f"ns:{key}:{n}")])
-            rows.append([InlineKeyboardButton("Скрыть кнопки", callback_data="nx:")])
+            rows.append([InlineKeyboardButton(self.t("button_hide"), callback_data="nx:")])
             await msg.reply_text(
                 _cut(candidate_details(cand, n)),
                 reply_markup=InlineKeyboardMarkup(rows),
@@ -1057,16 +1040,18 @@ class YouTubumBot:
         # ns: тема для текущего ролика
         project = self._current(user_id)
         if project is None:
-            await msg.reply_text("Ролик не выбран: /projects — или «Новый ролик с этой темой».")
+            await msg.reply_text(self.t("niche_no_project"))
             return
         if self.jobs.for_project(project.manifest.id):
-            await msg.reply_text("Дождитесь окончания задачи этого ролика.")
+            await msg.reply_text(self.t("wait_job"))
             return
         apply_topic(project, report, n)
         note = ""
         if project.manifest.plan_file and project.manifest.notes.get("script_source") != "imported":
-            note = "\nПлан уже написан по старой теме — он не меняется сам."
-        await msg.reply_text(f"Тема «{project.manifest.title}»: {cand.topic}.{note}")
+            note = "\n" + self.t("plan_old_topic")
+        await msg.reply_text(
+            self.t("niche_topic_set", title=project.manifest.title, topic=cand.topic) + note
+        )
         await self._send_card(msg, project)
 
     # --- свой сценарий -----------------------------------------------------------
@@ -1074,14 +1059,11 @@ class YouTubumBot:
     # --- инструменты ----------------------------------------------------------------
 
     def _tools_view(self) -> tuple[str, InlineKeyboardMarkup]:
-        text = (
-            "Инструменты до монтажа. Выключенный не требует ключа — этот шаг вы делаете сами.\n\n"
-            + "\n".join(status_lines(self.settings))
-        )
+        text = self.t("tools_head") + "\n\n" + "\n".join(status_lines(self.settings))
         rows = []
         for key, tool in TOOLS.items():
             on = self.settings.tool_enabled(key)
-            label = f"{'⏸ Выключить' if on else '▶️ Включить'}: {tool.title}"
+            label = self.t("button_tool_off" if on else "button_tool_on", tool=tool.title)
             rows.append([InlineKeyboardButton(label, callback_data=f"tool:{key}")])
         return text, InlineKeyboardMarkup(rows)
 
@@ -1097,12 +1079,13 @@ class YouTubumBot:
         try:
             set_tools(default_env_file(), changes)
         except OSError as exc:
-            await q.answer(f"Не удалось записать .env: {exc}", show_alert=True)
+            await q.answer(self.t("env_write_failed", error=exc), show_alert=True)
             return
         self.settings = apply_tools(self.settings, changes)
         self.jobs.set_env(tool_env(self.settings))
-        state = "включён" if changes[key] else "выключен"
-        await q.answer(f"{TOOLS[key].title}: {state}")
+        await q.answer(
+            self.t("tool_now_on" if changes[key] else "tool_now_off", tool=TOOLS[key].title)
+        )
         text, keyboard = self._tools_view()
         with contextlib.suppress(BadRequest):
             await q.message.edit_text(text, reply_markup=keyboard)
@@ -1113,16 +1096,13 @@ class YouTubumBot:
             return
         context.user_data["paste"] = []
         await update.effective_message.reply_text(
-            f"Вставьте сценарий для «{project.manifest.title}» — можно несколькими "
-            "сообщениями подряд. Части делятся по строкам «Часть 1», «Глава 2» или # в "
-            "Markdown, без них весь текст будет одной частью. В конце — /done, "
-            "передумали — /cancel."
+            self.t("paste_start", title=project.manifest.title)
         )
 
     async def cmd_done(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         paste = context.user_data.pop("paste", None)
         if not paste:
-            await update.effective_message.reply_text("Нечего сохранять: начните с /paste.")
+            await update.effective_message.reply_text(self.t("paste_nothing"))
             return
         project = await self._need_project(update)
         if project is None:
@@ -1136,7 +1116,7 @@ class YouTubumBot:
             return
         doc = m.document
         if (doc.file_size or 0) > self.download_limit:
-            await m.reply_text(f"Файл больше {human_size(self.download_limit)}.")
+            await m.reply_text(self.t("script_too_big", limit=human_size(self.download_limit)))
             return
         tmp = project.root / "script" / ".incoming"
         tmp.mkdir(parents=True, exist_ok=True)
@@ -1146,7 +1126,7 @@ class YouTubumBot:
             await tg_file.download_to_drive(dest)
             text = await asyncio.to_thread(read_script_file, dest)
         except (TelegramError, ScriptError, OSError) as exc:
-            await m.reply_text(f"Не получилось прочитать сценарий: {exc}")
+            await m.reply_text(self.t("script_read_failed", error=exc))
             return
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1158,19 +1138,18 @@ class YouTubumBot:
         context.user_data["pending_script"] = {"project": project.manifest.id, "text": text}
         if has_script(project):
             await message.reply_text(
-                f"У «{project.manifest.title}» уже есть сценарий. Заменить его? Озвучка по "
-                "частям и раскадровка старого текста будут сброшены.",
+                self.t("script_replace", title=project.manifest.title),
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
-                            InlineKeyboardButton("Заменить", callback_data="scr:yes"),
-                            InlineKeyboardButton("Отмена", callback_data="scr:no"),
+                            InlineKeyboardButton(self.t("button_replace"), callback_data="scr:yes"),
+                            InlineKeyboardButton(self.t("button_cancel"), callback_data="scr:no"),
                         ]
                     ]
                 ),  # fmt: skip
             )
             return
-        note = await message.reply_text("Сохраняю сценарий…")
+        note = await message.reply_text(self.t("script_saving"))
         await self._import_pending_script(note, context, message.from_user.id, True)
 
     async def _import_pending_script(
@@ -1178,16 +1157,16 @@ class YouTubumBot:
     ) -> None:
         pending = context.user_data.pop("pending_script", None)
         if not ok or not pending:
-            await msg.edit_text("Отменено." if not ok else "Текст потерялся — пришлите снова.")
+            await msg.edit_text(self.t("cancelled" if not ok else "script_lost"))
             return
         try:
             project = VideoProject.load(self.settings.projects_dir / pending["project"])
         except (ProjectError, ValueError) as exc:
-            await msg.edit_text(f"Ролик не найден: {exc}")
+            await msg.edit_text(self.t("project_load_failed", error=exc))
             return
         busy = self.jobs.for_project(project.manifest.id)
         if busy:
-            await msg.edit_text(f"Сейчас идёт «{busy.title}» — пришлите сценарий позже.")
+            await msg.edit_text(self.t("script_busy", job=busy.title))
             return
         try:
             chapters = await asyncio.to_thread(
@@ -1198,12 +1177,15 @@ class YouTubumBot:
                 force=True,
             )
         except (ScriptError, ProjectError, OSError) as exc:
-            await msg.edit_text(f"Не получилось сохранить сценарий: {exc}")
+            await msg.edit_text(self.t("script_save_failed", error=exc))
             return
         total = sum(c.target_words or 0 for c in chapters)
-        listing = "\n".join(f"{c.index}. {c.title} — {c.target_words} слов" for c in chapters)
+        listing = "\n".join(
+            self.t("script_saved_part", n=c.index, title=c.title, words=c.target_words)
+            for c in chapters
+        )
         await msg.edit_text(
-            _cut(f"📄 Сценарий сохранён — частей: {len(chapters)}, слов: {total}.\n\n{listing}")
+            _cut(self.t("script_saved", parts=len(chapters), words=total, parts_list=listing))
         )
         project = VideoProject.load(project.root)
         await self._send_card(msg, project)
@@ -1216,29 +1198,30 @@ class YouTubumBot:
             return
         board = load_storyboard(project)
         if board is None:
-            await update.effective_message.reply_text("Раскадровки ещё нет: /media")
+            await update.effective_message.reply_text(self.t("no_storyboard"))
             return
         args = context.args or []
         if not args or not args[0].isdigit():
             parts = "\n".join(
-                f"{c.index}. {c.title} — сцен: {len(c.scenes)}" for c in board.chapters
+                self.t("scenes_part", n=c.index, title=c.title, scenes=len(c.scenes))
+                for c in board.chapters
             )
-            await update.effective_message.reply_text(
-                f"{parts}\n\nСцены части: /scenes 3. Свой кадр — фото или видео с "
-                "подписью «часть.сцена», например 3.7"
-            )
+            await update.effective_message.reply_text(parts + "\n\n" + self.t("scenes_hint"))
             return
         index = int(args[0])
         cs = board.chapter(index)
         ch = next((c for c in project.manifest.chapters if c.index == index), None)
         if cs is None or ch is None:
-            await update.effective_message.reply_text(f"Нет части {index} в раскадровке.")
+            await update.effective_message.reply_text(self.t("scenes_no_part", n=index))
             return
         media = {i.scene: i for i in ch.media}
-        lines = [f"Часть {index}. {cs.title}"]
+        lines = [self.t("scenes_head", n=index, title=cs.title)]
         for sc in cs.scenes:
             item = media.get(sc.n)
-            got = ("свой" if item.source == "local" else item.source) if item else "нет кадра"
+            if item is None:
+                got = self.t("scene_missing")
+            else:
+                got = self.t("scene_own") if item.source == "local" else item.source
             lines.append(f"{index}.{sc.n} [{got}] {_cut(sc.text.strip(), 90)}")
         await update.effective_message.reply_text(_cut("\n".join(lines)))
 
@@ -1246,16 +1229,13 @@ class YouTubumBot:
         m = update.effective_message
         target = parse_scene_ref(m.caption)
         if target is None:
-            await m.reply_text(
-                "Чтобы поставить свой кадр, пришлите фото или видео с подписью "
-                "«часть.сцена», например 3.7. Номера сцен: /scenes"
-            )
+            await m.reply_text(self.t("scene_how"))
             return
         project = await self._need_project(update)
         if project is None:
             return
         if self.jobs.for_project(project.manifest.id):
-            await m.reply_text("Дождитесь окончания задачи этого ролика.")
+            await m.reply_text(self.t("wait_job"))
             return
         if m.photo:
             media, ext = m.photo[-1], ".jpg"
@@ -1266,10 +1246,7 @@ class YouTubumBot:
             media = m.document
             ext = Path(m.document.file_name or "").suffix.lower()
         if (media.file_size or 0) > self.download_limit:
-            await m.reply_text(
-                f"Файл больше {human_size(self.download_limit)} — так бот не скачает. "
-                "Поставьте его на компьютере: youtubum media scene … --file"
-            )
+            await m.reply_text(self.t("scene_too_big", limit=human_size(self.download_limit)))
             return
         chapter, scene = target
         tmp = project.root / "media" / ".incoming"
@@ -1280,15 +1257,12 @@ class YouTubumBot:
             await tg_file.download_to_drive(dest)
             item = await asyncio.to_thread(set_local_file, project, chapter, scene, dest)
         except (TelegramError, MediaError, ProjectError, OSError) as exc:
-            await m.reply_text(f"Не получилось поставить кадр: {exc}")
+            await m.reply_text(self.t("scene_failed", error=exc))
             return
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-        kind = "видео" if item.kind == "video" else "картинка"
-        await m.reply_text(
-            f"🎞 Сцена {chapter}.{scene}: теперь своя {kind}. Пересоберите ролик: /montage "
-            "(перерендерится только эта сцена)."
-        )
+        kind = self.t("scene_video" if item.kind == "video" else "scene_image")
+        await m.reply_text(self.t("scene_set", chapter=chapter, scene=scene, kind=kind))
 
 
 def niche_keyboard(report: NicheReport) -> InlineKeyboardMarkup:

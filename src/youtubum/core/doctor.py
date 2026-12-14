@@ -98,9 +98,69 @@ def check_ffmpeg(
     return Check("ok", "FFmpeg", detail)
 
 
-def check_keys(settings: Settings) -> list[Check]:
-    from youtubum.interface.state import AccessError, parse_allowed_users
+ACCESS_TITLE = "Кому можно пользоваться ботом"
 
+
+def check_access(settings: Settings) -> Check:
+    """Доступ к боту: список id в .env и/или ограничение в BotFather."""
+    from youtubum.interface.state import AccessError, access_mode, parse_allowed_users
+
+    try:
+        users = parse_allowed_users(settings.telegram_allowed_users)
+    except AccessError as exc:
+        return Check(
+            "fail", ACCESS_TITLE, str(exc), "Впишите в .env или запустите `youtubum setup`"
+        )
+    mode = access_mode(users, settings.telegram_botfather_access)
+    if mode == "list":
+        detail = f"{len(users)} чел.: " + ", ".join(str(u) for u in sorted(users))
+        if settings.telegram_botfather_access:
+            detail += " (и ограничение в BotFather)"
+        return Check("ok", ACCESS_TITLE, detail)
+    if mode == "botfather":
+        return Check(
+            "ok",
+            ACCESS_TITLE,
+            "решает Telegram: ограничение в @BotFather (Bot Settings → Access). "
+            "Если его выключить, бот будет отвечать любому",
+        )
+    return Check(
+        "fail",
+        ACCESS_TITLE,
+        "не задано — бот никому не ответит",
+        "Включите в @BotFather: Bot Settings → Access → Restrict bot usage и запустите "
+        "`youtubum setup` (ответьте «да» на вопрос про BotFather) — или впишите id в "
+        "TELEGRAM_ALLOWED_USERS (свой id подскажет @userinfobot)",
+    )
+
+
+def check_texts(settings: Settings) -> Check | None:
+    """Файл своих текстов бота: показать, только если в нём ошибка."""
+    from youtubum.interface.texts import FILE_NAME, TextsError, load_overrides, unknown_keys
+
+    path = settings.home / FILE_NAME
+    try:
+        load_overrides(path)
+    except TextsError as exc:
+        return Check(
+            "warn",
+            "Тексты бота",
+            f"в файле ошибка, бот пишет прежние тексты: {exc}",
+            "Откройте файл (`youtubum texts`) и исправьте эту строку: обычно не хватает "
+            "трёх апострофов ''' в конце текста",
+        )
+    extra = unknown_keys(path)
+    if extra:
+        return Check(
+            "warn",
+            "Тексты бота",
+            "незнакомые имена (бот их не использует): " + ", ".join(extra[:5]),
+            "Имя слева от = менять нельзя — правьте только текст между '''",
+        )
+    return None
+
+
+def check_keys(settings: Settings) -> list[Check]:
     checks: list[Check] = []
     setup_hint = "Впишите в .env или запустите `youtubum setup`"
 
@@ -126,28 +186,7 @@ def check_keys(settings: Settings) -> list[Check]:
     else:
         checks.append(Check("ok", "Токен Telegram-бота", "задан"))
 
-    try:
-        users = parse_allowed_users(settings.telegram_allowed_users)
-    except AccessError as exc:
-        checks.append(Check("fail", "Кому можно пользоваться ботом", str(exc), setup_hint))
-    else:
-        if users:
-            checks.append(
-                Check(
-                    "ok",
-                    "Кому можно пользоваться ботом",
-                    f"{len(users)} чел.: " + ", ".join(str(u) for u in sorted(users)),
-                )
-            )
-        else:
-            checks.append(
-                Check(
-                    "fail",
-                    "Кому можно пользоваться ботом",
-                    "TELEGRAM_ALLOWED_USERS пуст — бот никому не ответит",
-                    "Свой id подскажет @userinfobot. " + setup_hint,
-                )
-            )
+    checks.append(check_access(settings))
 
     from youtubum.core.tools import TOOLS
 
@@ -488,6 +527,9 @@ def run_checks(settings: Settings, *, online: bool = False) -> list[Check]:
     checks = [check_python(), check_env_files(env_files()), check_ffmpeg()]
     checks += check_keys(settings)
     checks += check_home(settings)
+    texts = check_texts(settings)
+    if texts:
+        checks.append(texts)
     if online:
         checks += online_checks(settings)
     return checks
